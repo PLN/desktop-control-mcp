@@ -923,3 +923,17 @@ test('jiggle() and locate() before the first frame establish the screen size the
     }
   }
 });
+
+test('a corner hover highlight larger than a short jog is cleared by stepping up jog amplitude', async () => {
+  const h = await sim({
+    cursor: { x: 0, y: 0 },
+    monitors: [{ x: 0, y: 0, width: 1280, height: 720 }],
+    controls: [{ rect: { x: 0, y: 0, width: 80, height: 48 }, fill: [40, 40, 40], highlight: { colour: [190, 190, 190], fadeMs: 0 } }],
+  });
+  try {
+    const o = await h.adapter.locate(sig());
+    assert.ok(o.position && dist(o.position, h.sim.viewportHotspot()) <= o.uncertaintyPx! + 0.5, JSON.stringify(o));
+  } finally {
+    await h.close();
+  }
+});

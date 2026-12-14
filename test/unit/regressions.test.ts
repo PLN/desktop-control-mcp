@@ -13,6 +13,7 @@ import { ConfigError } from '../../src/core/errors.js';
 import { FrameStore } from '../../src/core/frames/frame-store.js';
 import { InputGateImpl } from '../../src/core/input-gate.js';
 import { JsonError, parseJsonStrict } from '../../src/core/json-strict.js';
+import { KeyboardServiceImpl } from '../../src/core/keys/service.js';
 import { KEY_TABLE } from '../../src/core/keys/tables.js';
 import { createLogger, silentLogger } from '../../src/core/log.js';
 import { ProcessRedactor, scrubValue } from '../../src/core/redact.js';
@@ -146,5 +147,29 @@ test('InputGate: an already aborted call is refused at once, idle or busy, and n
   unblock();
   await busy;
   assert.equal(ran, false);
+  g.close();
+});
+
+test('KeyboardServiceImpl: type uses facet.defaultInterKeyDelayMs when delayMs is omitted and honours an explicit override', async () => {
+  const g = gate();
+  const seen: number[] = [];
+  const kb = new KeyboardServiceImpl({
+    target: 't',
+    clock: systemClock,
+    layout: { id: 'en-US', lookup: () => ({ code: 'KeyA', shift: false, altGr: false }) },
+    gate: g,
+    live: () => new AbortController().signal,
+    unreleased: () => {},
+    keyboard: () => ({
+      textPath: 'layout',
+      defaultInterKeyDelayMs: 25,
+      key: async () => {},
+      type: async (req) => { seen.push(req.interKeyDelayMs); return { chars: req.text.length, delivery: 'sent', drainMs: 0 }; },
+      leds: () => null,
+    }),
+  });
+  await kb.type('ab', { wait: false }, new AbortController().signal);
+  await kb.type('ab', { delayMs: 5, wait: false }, new AbortController().signal);
+  assert.deepEqual(seen, [25, 5]);
   g.close();
 });

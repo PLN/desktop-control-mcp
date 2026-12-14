@@ -78,6 +78,8 @@ export interface KeyboardFacet {
    * the layout active on the remote machine.
    */
   readonly textPath: 'unicode' | 'layout';
+  /** Default inter-key pause in ms when the caller omits delayMs (e.g. 25 ms for QEMU PS/2 FIFO). */
+  readonly defaultInterKeyDelayMs?: number;
   key(stroke: KeyStroke, signal: AbortSignal): Promise<void>;
   type(req: TypeRequest, signal: AbortSignal): Promise<TypeOutcome>;
   leds?(): KeyboardLeds | null;

@@ -417,9 +417,20 @@ export class RelativeEngine {
           if (disturbed++ < 1) continue;
           return { kind: 'none', reason: 'the cursor was moved by something else during the jog' };
         case 'animation':
-          if (animation < 2) {
+          if (animation === 0) {
             animation++;
             await this.pause(2 * this.h.settleMs(), signal);
+            continue;
+          }
+          // A persistent hover highlight (e.g. an 80x48 taskbar Start button) can swallow both ends
+          // of a short jog; step the jog amplitude up to clear it before switching diagonals.
+          if (animation < 3 && (counts.cx < JOG_MAX_COUNTS || counts.cy < JOG_MAX_COUNTS)) {
+            animation++;
+            counts = {
+              cx: Math.min(JOG_MAX_COUNTS, counts.cx * 2),
+              cy: Math.min(JOG_MAX_COUNTS, counts.cy * 2),
+              measured: counts.measured,
+            };
             continue;
           }
           if (!otherDiagonal) {

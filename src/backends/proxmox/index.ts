@@ -111,6 +111,9 @@ export class ProxmoxTargetBackend implements TargetBackend {
     };
     const keyboard: KeyboardFacet = {
       textPath: 'layout',
+      // QEMU's 256-byte PS/2 keyboard FIFO overflows around char 76 at 8 ms inter-key delay on
+      // sustained desktop_type bursts; 25 ms paces scancodes safely within guest IRQ drain rate.
+      defaultInterKeyDelayMs: 25,
       key: (stroke, signal) => this.key(stroke, signal),
       type: (req, signal) => this.type(req, signal),
       leds: () => this.leds(),

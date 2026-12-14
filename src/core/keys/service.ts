@@ -122,7 +122,7 @@ export class KeyboardServiceImpl implements KeyboardService {
     const sig = AbortSignal.any([signal, this.host.live()]);
     let outcome;
     try {
-      outcome = await facet.type({ text: normalised, interKeyDelayMs: opts.delayMs ?? DEFAULT_INTER_KEY_DELAY_MS }, sig);
+      outcome = await facet.type({ text: normalised, interKeyDelayMs: opts.delayMs ?? facet.defaultInterKeyDelayMs ?? DEFAULT_INTER_KEY_DELAY_MS }, sig);
     } catch (e) {
       const unreleased = isControlError(e) ? e.body.details?.unreleased : undefined;
       if (Array.isArray(unreleased) && unreleased.length) this.host.unreleased(unreleased as string[]);
