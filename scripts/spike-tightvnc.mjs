@@ -222,9 +222,8 @@ async function v14() {
       await sleep(1200);
       shots[c] = { keysyms, after: await save(conn, `v14-${c.replace(/\+/g, '-')}`) };
     }
-    // With Shift down, Tab is sent as ISO_Left_Tab (0xfe20), the shifted keysym of the Tab key, not Tab (0xff09).
-    // Record whether the server took 0xfe20 as Shift+Tab for the reverse window switch.
-    report('V14', shots, 'Did each combination act as sent: Task Manager; reopen closed tab (browser focused); reverse window switch? Alt+Shift+Tab sends ISO_Left_Tab 0xfe20, not Tab 0xff09: note whether the server honoured it.');
+    // With Shift down, Tab stays XK_Tab (0xff09): V14 showed TightVNC 2.8 drops ISO_Left_Tab (0xfe20).
+    report('V14', shots, 'Did each combination act as sent: Task Manager; reopen closed tab (browser focused); reverse window switch?');
   } finally { conn.close(); }
 }
 

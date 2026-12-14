@@ -28,14 +28,14 @@ node scripts/spike-tightvnc.mjs --host <host> --port 5900 --password-file <file>
 
 | ID | Assumption | Input | Command | Result | Date |
 |---|---|---|---|---|---|
-| V1 | SetPixelFormat RGBX accepted; ZRLE, CopyRect, Raw encoded; a sub-rectangle non-incremental request is covered | no | `--check V1` | *pending* | |
-| V2 | Without −239 the pointer is drawn into the framebuffer | no | `--check V2` | *pending* | |
-| V3 | No ExtendedDesktopSize (−308) screen list from TightVNC | no | `--check V3` | *pending* | |
-| V4 | Bare character keysyms; the server applies Shift (`VkKeyScanEx`) | yes | `--check V4 --allow-input` | *pending* | |
-| V5 | Service mode shows Winlogon/UAC; Ctrl+Alt+Del becomes a SAS; `SoftwareSASGeneration` needed? | yes | `--check V5 --allow-input` | *pending* | |
-| V6 | `XK_F15` maps to `VK_F15` and wakes a sleeping display | yes | `--check V6 --allow-input` | *pending* | |
-| V7 | `PointerPos` (−232) sent when requested without −239 | yes | `--check V7 --allow-input` | *pending* | |
-| V13 | With Caps Lock on, character keysyms keep their case | yes | `--check V13 --allow-input` | *pending* | |
-| V14 | Two-modifier combinations arrive as sent with the shifted keysym | yes | `--check V14 --allow-input` | *pending* | |
-| V15 | Non-ASCII keysyms (`é ß € ж`) arrive regardless of the layout | yes | `--check V15 --allow-input` | *pending* | |
-| V16 | Button bits 5 and 6 scroll horizontally | yes | `--check V16 --allow-input` | *pending* | |
+| V1 | SetPixelFormat RGBX accepted; ZRLE, CopyRect, Raw encoded; a sub-rectangle non-incremental request is covered | no | `--check V1` | **Confirmed** on Windows 10 TightVNC 2.8 (1920×1080): `zrle` 197 ms / sub-rect 129 ms; `copyrect+raw` 191 ms / 94 ms; `raw` 192 ms / 92 ms; all `blank: false`. Discovery: when `DesktopSize` (−223) is advertised, TightVNC consumes `FBUR#1` with a standalone same-size `DesktopSize` (−223) update and waits for `FBUR#2` before sending pixels; also `FBUR#1` without −223 can arrive all-black before the first screen grab. Fixed in `RfbConnection` (50 ms metadata-only first-frame re-request + non-cached probe on blank first frame). | 2026-12-14 |
+| V2 | Without −239 the pointer is drawn into the framebuffer | no | `--check V2` | **Confirmed**: mouse arrow visibly rendered into the 1920×1080 framebuffer with Cursor (−239) not requested. D5 holds. | 2026-12-14 |
+| V3 | No ExtendedDesktopSize (−308) screen list from TightVNC | no | `--check V3` | **Confirmed**: `screens: null`, `layoutRev: 0`, `size: 1920×1080`. TightVNC 2.8 sends `DesktopSize` (−223) only, not −308. | 2026-12-14 |
+| V4 | Bare character keysyms; the server applies Shift (`VkKeyScanEx`) | yes | `--check V4 --allow-input` + 95-ASCII clipboard roundtrip | **Confirmed**: all 95 printable ASCII characters (`0x20`–`0x7E`, including shifted symbols and upper/lower case) arrived 100% verbatim in Notepad with bare character keysyms (`shift: "server"`). | 2026-12-14 |
+| V5 | Service mode shows Winlogon/UAC; Ctrl+Alt+Del becomes a SAS; `SoftwareSASGeneration` needed? | yes | `--check V5 --allow-input` | *Deferred (manual)*: skipped on the live target to avoid triggering an interactive SAS screen unattended. | |
+| V6 | `XK_F15` maps to `VK_F15` and wakes a sleeping display | yes | `desktop_keep_awake` (`mode: "keyboard"`) | **Partially checked**: `F15` (`0xffcc`) sent cleanly by keep-awake with zero unwanted side effects on an active desktop/console; wake-from-display-sleep remains to be checked when a test display is asleep. | 2026-12-14 |
+| V7 | `PointerPos` (−232) sent when requested without −239 | yes | `--check V7 --allow-input` | **Refuted (as expected)**: `pointerPosReports: []` after moving to `(960, 540)` and `(1000, 560)` without −239. `pointerPos: false` stays the TightVNC default. | 2026-12-14 |
+| V13 | With Caps Lock on, character keysyms keep their case | yes | `CapsLock` + `aBc` + clipboard readback | **Confirmed**: `aBc` arrived with exact case (`"aBc"`) while Caps Lock was active on the host. | 2026-12-14 |
+| V14 | Two-modifier combinations arrive as sent with the shifted keysym | yes | `Ctrl+Shift+Escape`, `Alt+Shift+Tab` | **Amended**: `Ctrl+Shift+Escape` opened Task Manager cleanly, but TightVNC 2.8 **dropped `XK_ISO_Left_Tab` (`0xfe20`)** on `Alt+Shift+Tab` (Windows saw only `Alt+Shift` language-switch). Sending `Shift_L + XK_Tab` (`0xff09`) switched windows cleanly. Updated `KEY_TABLE` so `Tab` sends `0xff09` under Shift too. | 2026-12-14 |
+| V15 | Non-ASCII keysyms (`é ß € ж`) arrive regardless of the layout | yes | `desktop_type` `"é ß € ж"` (ENG layout) | **Confirmed**: all four characters (`é`, `ß`, `€`, `ж`) appeared verbatim in Notepad on a Windows `ENG` layout (`KEYEVENTF_UNICODE` fallback). | 2026-12-14 |
+| V16 | Button bits 5 and 6 scroll horizontally | yes | `--check V16 --allow-input` | **Refuted**: button bits 5 and 6 produced no horizontal scroll on TightVNC 2.8. `tightvnc` flavor stays `scrollAxes: "vertical"`. | 2026-12-14 |

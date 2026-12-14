@@ -22,7 +22,9 @@ const rows: Array<[DomCode, number, number?]> = [
   ['Minus', 0x2d, 0x5f], ['Equal', 0x3d, 0x2b], ['BracketLeft', 0x5b, 0x7b], ['BracketRight', 0x5d, 0x7d],
   ['Backslash', 0x5c, 0x7c], ['Semicolon', 0x3b, 0x3a], ['Quote', 0x27, 0x22], ['Backquote', 0x60, 0x7e],
   ['Comma', 0x2c, 0x3c], ['Period', 0x2e, 0x3e], ['Slash', 0x2f, 0x3f], ['IntlBackslash', 0x3c, 0x3e],
-  ['Enter', 0xff0d], ['Tab', 0xff09, 0xfe20], ['Space', 0x20], ['Backspace', 0xff08], ['Escape', 0xff1b],
+  // Tab stays XK_Tab (0xff09) under Shift: TightVNC 2.8 drops XK_ISO_Left_Tab (0xfe20) (spike V14),
+  // while Shift_L + XK_Tab works across TightVNC, X11, and QEMU.
+  ['Enter', 0xff0d], ['Tab', 0xff09], ['Space', 0x20], ['Backspace', 0xff08], ['Escape', 0xff1b],
   ['Insert', 0xff63], ['Delete', 0xffff], ['Home', 0xff50], ['End', 0xff57], ['PageUp', 0xff55], ['PageDown', 0xff56],
   ['ArrowLeft', 0xff51], ['ArrowUp', 0xff52], ['ArrowRight', 0xff53], ['ArrowDown', 0xff54],
   ['ShiftLeft', 0xffe1], ['ShiftRight', 0xffe2], ['ControlLeft', 0xffe3], ['ControlRight', 0xffe4],

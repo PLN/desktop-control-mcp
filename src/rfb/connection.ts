@@ -63,6 +63,9 @@ export interface RfbEvents {
 const MAX_CUT_TEXT = 256 * 1024;
 /** A ServerCutText longer than this is a broken or hostile server, not a clipboard. */
 const MAX_CUT_TEXT_DISCARD = 16 * 1024 * 1024;
+/** Grace window before re-requesting the first frame after a metadata-only update (e.g. TightVNC's initial -223). */
+const META_REREQUEST_MS = 50;
+const MAX_EPOCH_META_RETRIES = 16;
 
 interface UpdateListener {
   /** An update message starts; updateOffset is the stream offset of its first byte. */
@@ -89,6 +92,9 @@ export class RfbConnection {
   private confirmedAt = 0;
   private epochCoverage: Coverage;
   private ready = false;
+  private blankSettled = false;
+  private epochMetaRetries = 0;
+  private epochMetaTimer: NodeJS.Timeout | null = null;
   private epochRequestAt = 0;
   private screens_: RfbScreen[] | null = null;
   private layoutRev_ = 0;
@@ -225,9 +231,12 @@ export class RfbConnection {
         const epoch = this.epoch_;
         try {
           if (req.maxAgeMs > 0) {
-            if (this.now() - this.confirmedAt <= req.maxAgeMs) return this.snapshot('cached');
+            if (this.now() - this.confirmedAt <= req.maxAgeMs && (this.blankSettled || !this.blank())) {
+              return this.snapshot('cached');
+            }
             await this.bestEffort(signal);
             if (this.epoch_ !== epoch || !this.ready) throw new Restart();
+            this.blankSettled = true;
             return this.snapshot('best-effort');
           }
           await this.refreshed(req.region, signal);
@@ -466,8 +475,15 @@ export class RfbConnection {
 
   private full(): FbRect { return { x: 0, y: 0, width: this.fb.width, height: this.fb.height }; }
 
+  private clearEpochMetaTimer(): void {
+    if (this.epochMetaTimer) { clearTimeout(this.epochMetaTimer); this.epochMetaTimer = null; }
+  }
+
   private startEpoch(): void {
+    this.clearEpochMetaTimer();
     this.ready = false;
+    this.blankSettled = false;
+    this.epochMetaRetries = 0;
     this.epochCoverage = new Coverage(this.full());
     this.requestFull();
   }
@@ -515,11 +531,13 @@ export class RfbConnection {
   }
 
   private async readUpdate(offset: number): Promise<void> {
+    this.clearEpochMetaTimer();
     this.inMessage = true;
     for (const l of [...this.listeners]) l.begin?.(offset);
     await this.reader.bytes(1);
     const count = await this.reader.u16();
     let pixels = false;
+    let resized = false;
     const pixelRects: FbRect[] = [];
     for (let i = 0; i < count; i++) {
       const x = await this.reader.u16();
@@ -537,6 +555,7 @@ export class RfbConnection {
           pixel = false;
           if (width !== this.fb.width || height !== this.fb.height) {
             this.resize(width, height);
+            resized = true;
             if (this.screens_ !== null) this.setScreens(null);
             pixels = false;            // rectangles before the resize painted the old framebuffer
           }
@@ -544,7 +563,10 @@ export class RfbConnection {
         case Encoding.ExtendedDesktopSize: {
           pixel = false;
           const screens = await readExtendedDesktopSize(this.reader);
-          if (this.extendedDesktopSize(y, width, height, screens)) pixels = false;
+          if (this.extendedDesktopSize(y, width, height, screens)) {
+            resized = true;
+            pixels = false;
+          }
           break;
         }
         case Encoding.PointerPos:
@@ -594,7 +616,21 @@ export class RfbConnection {
       }
     }
     if (!this.ready && this.epochCoverage.complete()) this.ready = true;
+    if (pixels) this.epochMetaRetries = 0;
     this.incrementalOutstanding = false;
+    if (!this.ready && !resized && !pixels && !this.closedError && this.epochMetaRetries < MAX_EPOCH_META_RETRIES) {
+      // Some servers (e.g. TightVNC 2.8 with DesktopSize -223) consume the initial non-incremental
+      // request to send a same-size metadata-only update and wait for another request before sending
+      // pixels. Wait briefly so servers that send -308 and pixels back-to-back do not get a duplicate.
+      this.clearEpochMetaTimer();
+      this.epochMetaTimer = setTimeout(() => {
+        this.epochMetaTimer = null;
+        if (!this.closedError && !this.ready && !this.inMessage) {
+          this.epochMetaRetries++;
+          this.requestFull();
+        }
+      }, META_REREQUEST_MS);
+    }
     for (const l of [...this.listeners]) l.end?.(pixels, offset);
     this.pump();
   }
@@ -677,6 +713,7 @@ export class RfbConnection {
 
   private fail(error: Error, graceful = false): void {
     if (this.closedError) return;
+    this.clearEpochMetaTimer();
     this.closedError = error instanceof RfbError ? error : new RfbError('SESSION_LOST', 'io', error.message);
     for (const l of [...this.listeners]) l.closed?.(this.closedError);
     this.listeners.clear();

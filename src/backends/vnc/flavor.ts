@@ -13,7 +13,7 @@ export interface FlavorDefaults {
 }
 
 export const FLAVORS: Record<Flavor, FlavorDefaults> = {
-  // V4: TightVNC applies the Shift state itself. V16: horizontal scrolling unproven.
+  // V4: TightVNC applies Shift itself. V16: button bits 5/6 do not scroll horizontally on TightVNC 2.8.
   tightvnc: { shift: 'server', scrollAxes: 'vertical', frameLatencyMs: 200, initialRefreshMs: 1000 },
   tigervnc: { shift: 'server', scrollAxes: 'both', frameLatencyMs: 50, initialRefreshMs: 1000 },
   qemu: { shift: 'client', scrollAxes: 'both', frameLatencyMs: 50, initialRefreshMs: 5000 },

@@ -282,3 +282,34 @@ test('a refresh cancelled after strip 1 of 3: remaining two separate strips are 
     assert.deepEqual(rgb(f.data, W, 10, H - 2), [0, 200, 0], 'both delayed red strips were drained before accepting green');
   } finally { c.close(); await m.close(); }
 });
+
+test('TightVNC initial same-size DesktopSize (-223) consuming FBUR#1: client re-requests and completes first frame', async () => {
+  const W = 64, H = 48;
+  const m = await MockRfbServer.start({ width: W, height: H });
+  m.paint({ x: 0, y: 0, width: W, height: H }, [12, 34, 56]);
+  m.ignoreFull = true;
+  const c = await openConn(m, { firstFrameTimeoutMs: 2000 });
+  try {
+    await m.waitFor((ms) => ms.some((x) => x.type === 'fbur' && !x.incremental));
+    await m.sendUpdate([{ kind: 'desktopsize', width: W, height: H }]);
+    m.ignoreFull = false;
+    const f = await c.capture({ maxAgeMs: 60_000 });
+    assert.deepEqual(rgb(f.data, W, 10, 10), [12, 34, 56]);
+    assert.ok(m.requests().filter((r) => !r.incremental).length >= 2, 'sent a follow-up full request after metadata-only reply');
+  } finally { c.close(); await m.close(); }
+});
+
+test('cold-start blank first frame does not serve stale cached black when real pixels arrive within latencyHintMs', async () => {
+  const W = 64, H = 48;
+  const m = await MockRfbServer.start({ width: W, height: H });
+  const c = await openConn(m, { latencyHintMs: 150 });
+  try {
+    for (let i = 0; i < 100 && !c.epochReady; i++) await sleep(5);
+    assert.equal(c.epochReady, true);
+    assert.equal(c.blank(), true);
+    setTimeout(() => m.paint({ x: 0, y: 0, width: W, height: H }, [10, 120, 220]), 35);
+    const f = await c.capture({ maxAgeMs: 60_000 });
+    assert.equal(f.freshness, 'best-effort');
+    assert.deepEqual(rgb(f.data, W, 10, 10), [10, 120, 220]);
+  } finally { c.close(); await m.close(); }
+});

@@ -85,8 +85,8 @@ test('key table: the irregular keysyms are pinned', () => {
   for (const [code, keysym] of Object.entries(pins)) {
     assert.equal(KEY_TABLE.get(code as never)?.keysym, keysym, code);
   }
-  // Shift+Tab sends ISO_Left_Tab (0xfe20), as X11 does; whether TightVNC acts on it is spike V14.
-  assert.equal(KEY_TABLE.get('Tab')?.shifted, 0xfe20);
+  // Spike V14: TightVNC 2.8 ignores XK_ISO_Left_Tab (0xfe20) and requires Shift_L + XK_Tab (0xff09).
+  assert.equal(KEY_TABLE.get('Tab')?.shifted, undefined);
 });
 
 test('KeyStrokeMapper: a key-up repeats the keysym of its key-down even after the modifier went up', () => {
