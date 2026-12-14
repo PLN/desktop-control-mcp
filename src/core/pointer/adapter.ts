@@ -102,8 +102,10 @@ export class PointerAdapterImpl implements PointerAdapter {
     const facet = this.facet();
     this.checkButton(facet, button);
     const id = `button ${button}`;
+    const live = this.host.live();
+    const gen = this.host.generation();
     try {
-      await facet.button(button, down, this.sig(signal));
+      await facet.button(button, down, AbortSignal.any([signal, live]));
     } catch (e) {
       if (down && !notSent(e)) {
         // The press may have arrived: whatever happens next, it is released on reconnect.
@@ -111,6 +113,10 @@ export class PointerAdapterImpl implements PointerAdapter {
         throw partial(e, true, 'unknown');
       }
       throw e;
+    }
+    if (live.aborted || this.host.generation() !== gen) {
+      if (down) this.host.unreleased([id]);
+      throw partial(live.reason ?? err('SESSION_LOST', 'the connection was replaced while the button event was being written', { target: this.host.target }), true, 'unknown');
     }
     this.host.gate.noteInput('pointer');
     if (down) this.owed.delete(id);
@@ -253,9 +259,14 @@ export class PointerAdapterImpl implements PointerAdapter {
       throw err('POINTER_ABSOLUTE_UNAVAILABLE', 'this target cannot move the pointer to a point', { target: this.host.target, cause: 'translation_unavailable', input: 'not_sent' });
     }
     const reportedSeq = facet.reportedPosition?.()?.seq ?? 0;
+    const live = this.host.live();
+    const gen = this.host.generation();
     await facet.moveAbsolute(to, signal);
+    if (live.aborted || this.host.generation() !== gen) {
+      throw partial(live.reason ?? err('SESSION_LOST', 'the connection was replaced while the pointer move was being written', { target: this.host.target }), true, 'unknown');
+    }
     this.host.gate.noteInput('pointer');
-    this.trackState.commanded(to, this.host.clock.now(), this.host.generation(), this.host.epoch(), reportedSeq);
+    this.trackState.commanded(to, this.host.clock.now(), gen, this.host.epoch(), reportedSeq);
     if (this.owed.size) {
       // This event carried a mask without the owed buttons: they are released now.
       const ids = [...this.owed];

@@ -337,3 +337,74 @@ test('a region screenshot is described in image terms only: no source rectangle 
     assert.ok(!/\(\d+, \d+\)/.test(r.text), r.text);                         // the source origin was (20, 40)
   });
 });
+
+test('typing write settling after reconnect flushes key-ups on the new connection right away', async () => {
+  await withHarness({ vnc: { keyboard: { shift: 'client' } } }, async (h) => {
+    ok(await h.call('desktop_screenshot', {}));
+    const held = holdWrites(h, (d) => isKey(d, true, XK.A));
+    const p = h.call('desktop_type', { text: 'A' });
+    await until(held.hit);
+    h.mock.kick();
+    await until(() => runtime(h).backend.session().state === 'disconnected');
+    ok(await h.call('desktop_screenshot', {}));                            // generation 2
+    held.open();                                                           // generation 1's A-down settles now
+    const e = errorOf(await p);
+    assert.equal(e.code, 'INPUT_STATE_UNKNOWN');
+    await h.mock.waitFor(() => h.mock.keys().some((k) => !k.down && k.keysym === XK.Shift_L));
+    const keys = h.mock.keys();
+    const aUp = keys.findIndex((k) => !k.down && k.keysym === XK.A);
+    const shiftUp = keys.findIndex((k) => !k.down && k.keysym === XK.Shift_L);
+    assert.ok(aUp >= 0 && shiftUp > aUp, `expected A up then Shift_L up on gen 2: ${JSON.stringify(keys)}`);
+  });
+});
+
+test('delayed Shift-down settling after reconnect does not pollute generation 2 keyboard state or holds', async () => {
+  await withHarness({}, async (h) => {
+    ok(await h.call('desktop_screenshot', {}));
+    const held = holdWrites(h, (d) => isKey(d, true, XK.Shift_L));
+    const p = h.call('desktop_key', { key: 'ShiftLeft', action: 'down' });
+    await until(held.hit);
+    h.mock.kick();
+    await until(() => runtime(h).backend.session().state === 'disconnected');
+    ok(await h.call('desktop_screenshot', {}));                            // generation 2
+    held.open();
+    const e = errorOf(await p);
+    assert.equal(e.code, 'INPUT_STATE_UNKNOWN');
+    assert.deepEqual(runtime(h).gate.held(), [], 'no phantom ShiftLeft hold on generation 2');
+    await h.mock.waitFor(() => h.mock.keys().some((k) => !k.down && k.keysym === XK.Shift_L));
+    const before = h.mock.keys().length;
+    ok(await h.call('desktop_key', { key: 'Digit1' }));
+    await h.mock.waitFor(() => h.mock.keys().length >= before + 2);
+    assert.deepEqual(h.mock.keys().slice(before), [kd(0x31), ku(0x31)], 'Digit1 sent unshifted 1, not !');
+  });
+});
+
+test('delayed move and button-down settling after reconnect do not leak position or holds onto generation 2', async () => {
+  await withHarness({}, async (h) => {
+    ok(await h.call('desktop_screenshot', {}));
+    const heldMove = holdWrites(h, (d) => d[0] === 5 && d[1] === 0);
+    const pMove = h.call('desktop_mouse_move', { x: 40, y: 40 });
+    await until(heldMove.hit);
+    h.mock.kick();
+    await until(() => runtime(h).backend.session().state === 'disconnected');
+    ok(await h.call('desktop_screenshot', {}));                            // generation 2
+    heldMove.open();
+    const eMove = errorOf(await pMove);
+    assert.equal(eMove.code, 'INPUT_STATE_UNKNOWN');
+    assert.equal(runtime(h).pointer.track().pos, null, 'generation 1 move did not populate generation 2 track');
+    const nudgeErr = errorOf(await h.call('desktop_mouse_move', { dx: 5, dy: 5 }));
+    assert.equal(nudgeErr.code, 'POINTER_POSITION_UNKNOWN');
+
+    ok(await h.call('desktop_mouse_move', { x: 15, y: 15 }));
+    const heldBtn = holdWrites(h, (d) => d[0] === 5 && (d[1]! & 1) === 1);
+    const pBtn = h.call('desktop_mouse_click', { action: 'down' });
+    await until(heldBtn.hit);
+    h.mock.kick();
+    await until(() => runtime(h).backend.session().state === 'disconnected');
+    ok(await h.call('desktop_screenshot', {}));                            // generation 3
+    heldBtn.open();
+    const eBtn = errorOf(await pBtn);
+    assert.equal(eBtn.code, 'INPUT_STATE_UNKNOWN');
+    assert.deepEqual(runtime(h).gate.held(), [], 'no phantom button hold on generation 3');
+  });
+});

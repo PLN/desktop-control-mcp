@@ -71,13 +71,18 @@ export class KeyboardServiceImpl implements KeyboardService {
   async down(key: string, session: Session, signal: AbortSignal): Promise<{ key: string }> {
     const code = this.single(key);
     const id = `key ${code}`;
+    const live = this.host.live();
     try {
-      await this.facet().key({ code, down: true }, AbortSignal.any([signal, this.host.live()]));
+      await this.facet().key({ code, down: true }, AbortSignal.any([signal, live]));
     } catch (e) {
       if (notSent(e)) throw e;
       // The key-down may have arrived: whatever happens next, it is released on reconnect.
       this.host.unreleased([id]);
       throw partial(e, true, 'unknown');
+    }
+    if (live.aborted) {
+      this.host.unreleased([id]);
+      throw partial(live.reason ?? err('SESSION_LOST', 'the connection was replaced while the key-down was being written', { target: this.host.target }), true, 'unknown');
     }
     this.host.gate.noteInput('keyboard');
     this.host.gate.noteHeld(id, session, true);
@@ -86,10 +91,14 @@ export class KeyboardServiceImpl implements KeyboardService {
 
   async up(key: string, session: Session, signal: AbortSignal): Promise<{ key: string }> {
     const code = this.single(key);
+    const live = this.host.live();
     try {
-      await this.facet().key({ code, down: false }, AbortSignal.any([signal, this.host.live()]));
+      await this.facet().key({ code, down: false }, AbortSignal.any([signal, live]));
     } catch (e) {
       throw markInput(e, 'unknown');
+    }
+    if (live.aborted) {
+      throw partial(live.reason ?? err('SESSION_LOST', 'the connection was replaced while the key-up was being written', { target: this.host.target }), true, 'unknown');
     }
     this.host.gate.noteInput('keyboard');
     this.host.gate.noteHeld(`key ${code}`, session, false);

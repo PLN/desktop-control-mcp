@@ -248,3 +248,54 @@ test('a key event queued behind a slow write is never written once its signal ab
     assert.deepEqual(m.keys(), [], 'the aborted key-down never reached the wire');
   } finally { c.close(); await m.close(); }
 });
+
+test('two consecutive cancelled refreshed captures: neither late answer satisfies the next strict capture', async () => {
+  const m = await MockRfbServer.start({ width: 64, height: 48 });
+  m.paint({ x: 0, y: 0, width: 64, height: 48 }, [0, 0, 0]);
+  const c = await openConn(m, { refreshBaseMs: 300, initialRefreshMs: 20 });
+  try {
+    await c.capture({ maxAgeMs: 0 });
+    m.paint({ x: 0, y: 0, width: 64, height: 48 }, [200, 0, 0]);
+    m.holdFull = true;
+    const ac1 = new AbortController();
+    const p1 = c.capture({ maxAgeMs: 0 }, ac1.signal);
+    for (let i = 0; i < 100 && m.heldCount() < 1; i++) await sleep(5);
+    ac1.abort();
+    await assert.rejects(p1);
+
+    const ac2 = new AbortController();
+    const p2 = c.capture({ maxAgeMs: 0 }, ac2.signal);
+    for (let i = 0; i < 100 && m.heldCount() < 2; i++) await sleep(5);
+    ac2.abort();
+    await assert.rejects(p2);
+
+    m.holdFull = false;
+    m.paint({ x: 0, y: 0, width: 64, height: 48 }, [0, 200, 0]);
+    const f = await c.capture({ maxAgeMs: 0 });
+    assert.deepEqual(rgb(f.data, 64, 63, 47), [0, 200, 0], 'drained both cancelled replies and got fresh green');
+  } finally { c.close(); await m.close(); }
+});
+
+test('warm incremental drain leaves no stale full reply for the following strict capture', async () => {
+  const m = await MockRfbServer.start({ width: 64, height: 48 });
+  m.paint({ x: 0, y: 0, width: 64, height: 48 }, [0, 0, 0]);
+  const c = await openConn(m, { refreshBaseMs: 300, initialRefreshMs: 20 });
+  try {
+    await c.capture({ maxAgeMs: 0 });
+    await sleep(5);
+    await c.capture({ maxAgeMs: 1 });                                      // warm incremental outstanding
+    await m.waitFor((ms) => ms.some((x) => x.type === 'fbur' && x.incremental));
+    m.holdIncremental = true;
+    m.paint({ x: 0, y: 0, width: 64, height: 48 }, [200, 0, 0]);          // red pre-action held
+    for (let i = 0; i < 100 && m.heldCount() === 0; i++) await sleep(5);
+    m.paint({ x: 0, y: 0, width: 64, height: 48 }, [0, 0, 200]);          // blue during capture 1
+    const f1 = await c.capture({ maxAgeMs: 0 });
+    assert.deepEqual(rgb(f1.data, 64, 63, 47), [0, 0, 200]);
+
+    m.paint({ x: 0, y: 0, width: 64, height: 48 }, [0, 200, 0]);          // green before capture 2
+    const fullBefore = m.requests().filter((r) => !r.incremental).length;
+    const f2 = await c.capture({ maxAgeMs: 0 });
+    assert.deepEqual(rgb(f2.data, 64, 63, 47), [0, 200, 0], 'capture 2 gets green, never stale blue');
+    assert.equal(m.requests().filter((r) => !r.incremental).length - fullBefore, 1, 'capture 2 needed one request');
+  } finally { c.close(); await m.close(); }
+});

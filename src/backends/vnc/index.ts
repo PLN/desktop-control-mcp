@@ -156,14 +156,7 @@ export class VncTargetBackend implements TargetBackend {
     this.lastPos = null;          // starts as null on every connection (§8.1.6)
     this.releasePos = null;
     this.lastEpoch = conn.epoch;
-    if (this.owedKeyUps.size) {
-      const owed = [...this.owedKeyUps].reverse();
-      this.owedKeyUps.clear();
-      const signal = cleanupSignal();
-      for (const keysym of owed) {
-        conn.keyEvent(keysym, false, signal).catch(() => { this.owedKeyUps.add(keysym); });
-      }
-    }
+    this.flushOwedKeyUps(conn);
     conn.on('resize', ({ width, height, epoch }) => {
       this.lastEpoch = epoch;
       if (this.mask !== 0) {
@@ -276,6 +269,16 @@ export class VncTargetBackend implements TargetBackend {
 
   /* ---- keyboard --------------------------------------------------------------------------- */
 
+  private flushOwedKeyUps(conn: RfbConnection): Promise<void> {
+    if (!this.owedKeyUps.size || this.conn !== conn || conn.isClosed) return Promise.resolve();
+    const owed = [...this.owedKeyUps];
+    this.owedKeyUps.clear();
+    const signal = cleanupSignal();
+    return Promise.all(owed.map((keysym) =>
+      conn.keyEvent(keysym, false, signal).catch(() => { this.owedKeyUps.add(keysym); }),
+    )).then(() => {});
+  }
+
   private async key(stroke: KeyStroke, signal: AbortSignal): Promise<void> {
     const conn = this.requireConn('not_sent');
     if (stroke.down) {
@@ -283,16 +286,25 @@ export class VncTargetBackend implements TargetBackend {
       try {
         await this.writeInput(conn, signal, (s) => conn.keyEvent(keysym, true, s));
       } catch (e) {
-        // A key-down that may have arrived is remembered, so its key-up repeats this keysym.
-        if (!(isControlError(e) && e.body.input === 'not_sent')) this.mapper.noteDown(stroke.code, keysym);
+        if (!(isControlError(e) && e.body.input === 'not_sent')) {
+          if (this.conn && this.conn !== conn && !this.conn.isClosed) {
+            // Reconnected to a newer connection while this old write was settling: release on the
+            // live connection immediately and do not mark the key held in the mapper.
+            this.owedKeyUps.add(keysym);
+            await this.flushOwedKeyUps(this.conn);
+          } else {
+            // Still on the same connection or disconnected before reconnect: remember keysym for key-up.
+            this.mapper.noteDown(stroke.code, keysym);
+          }
+        }
         throw e;
       }
-      this.mapper.noteDown(stroke.code, keysym);
+      if (this.conn === conn) this.mapper.noteDown(stroke.code, keysym);
       return;
     }
     const keysym = this.mapper.upKeysym(stroke.code);
     await this.writeInput(conn, signal, (s) => conn.keyEvent(keysym, false, s));
-    this.mapper.noteUp(stroke.code);
+    if (this.conn === conn) this.mapper.noteUp(stroke.code);
   }
 
   private async type(req: TypeRequest, signal: AbortSignal): Promise<TypeOutcome> {
@@ -358,6 +370,15 @@ export class VncTargetBackend implements TargetBackend {
       }
     }
     for (const keysym of stuck) this.owedKeyUps.add(keysym);
+    if (stuck.length && this.conn && this.conn !== conn && !this.conn.isClosed) {
+      // A new connection already opened while the old write was settling: flush key-ups now instead
+      // of waiting for another reconnect.
+      await this.flushOwedKeyUps(this.conn);
+      const stillStuck = stuck.filter((k) => this.owedKeyUps.has(k));
+      if (stillStuck.length === 0) return [];
+      stuck.length = 0;
+      stuck.push(...stillStuck);
+    }
     if (stuck.length) {
       this.host.log.warn('typing stopped with keys down that could not be released; they are released on the next connection', {
         target: this.host.target, keysyms: stuck.map((x) => `0x${x.toString(16)}`),
@@ -479,7 +500,15 @@ export class VncTargetBackend implements TargetBackend {
     }
     try {
       await write(signal);
+      if (this.conn !== conn || conn.isClosed) {
+        throw err('INPUT_STATE_UNKNOWN', 'the connection closed while input was being written; it may or may not have arrived', {
+          target: this.host.target, cause: 'session_lost', input: 'unknown', retryable: false,
+          next: [{ tool: 'desktop_release_all', args: { target: this.host.target } }, { tool: 'desktop_screenshot', args: { target: this.host.target } }],
+          details: { endpoint: this.endpoint },
+        });
+      }
     } catch (e) {
+      if (isControlError(e)) throw e;
       if (signal.aborted && (e === signal.reason || (isRfbError(e) && e.code === 'ABORTED'))) {
         throw this.aborted(signal, alreadySent, 'the call was cancelled before this input was sent');
       }

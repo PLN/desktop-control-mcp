@@ -105,14 +105,12 @@ export class RfbConnection {
   private refreshTail: Promise<void> = Promise.resolve();
   private activeRefreshed = 0;
   /**
-   * An answer to a non-incremental request that no capture collected may still be on its way: a
-   * refreshed capture that was cancelled or timed out after writing its request, or one that wrote a
-   * second request and completed on an update that began before that request was written. A refreshed
-   * capture that starts while this is set treats the next update as ambiguous. It is cleared by the
-   * first pixel update that begins at or after strayFrom while no refreshed capture runs, and by the
-   * completion of a refreshed capture that leaves nothing uncollected.
+   * Upper bound on uncollected pixel-update answers that may still be in flight from cancelled or
+   * timed-out refreshed captures. A refreshed capture drains that many updates (plus one when an
+   * incremental request is outstanding) using 1×1 non-incremental probes before requesting its real
+   * region, so stale answers never satisfy it and no extra full-region reply is left on the wire.
    */
-  private strayPending = false;
+  private strayCount = 0;
   private strayFrom = 0;
   private measuredRefreshMs: number;
   private requestsWritten = 0;
@@ -330,81 +328,113 @@ export class RfbConnection {
     const r = (region && clip(region, this.fb)) ?? this.full();
     const coverage = new Coverage(r);
     const deadline = this.opts.refreshBaseMs + this.measuredRefreshMs;
-    // Only rectangles of updates whose first byte arrived after the request was written count
-    // (§8.1.5). The offset is taken in the same synchronous step as the write: an answer that comes
-    // back before the write's promise settles is still counted.
+    // A 1×1 non-incremental probe strictly smaller than (or disjoint from) r used to flush stale
+    // answers when an incremental or cancelled request may still be on the wire. Because a 1×1
+    // probe cannot cover a larger region (and is disjoint when r is 1×1 on fb.width > 1), any
+    // non-merged probe reply arriving after the real request is written cannot satisfy coverage,
+    // and FIFO delivery drains it before the real reply completes — leaving zero stray full frames.
+    const probeRect: FbRect = r.width === 1 && r.height === 1 && this.fb.width > 1
+      ? { x: r.x === 0 ? 1 : 0, y: r.y, width: 1, height: 1 }
+      : { x: r.x, y: r.y, width: 1, height: 1 };
+    const isProbeRect = (rect: FbRect): boolean =>
+      rect.x === probeRect.x && rect.y === probeRect.y && rect.width === 1 && rect.height === 1;
+
     let fromOffset = Infinity;
-    let lastWriteOffset = Infinity;
+    let freshOffset = Infinity;
     let writtenAt = 0;
     let written = 0;
+    let initialToSkip = 0;
+    let toSkip = 0;
+    let received = 0;
+    let probesSent = 0;
+    let freshWritten = false;
     let completed = false;
+    let currentRects: FbRect[] = [];
     // A request still queued behind other writes when the capture ends is dropped, not written.
     const writes = new AbortController();
-    // An incremental request, or an answer no capture collected, was outstanding when this request
-    // was written: the first pixel update after the write may answer that one, with pixels from
-    // before the action. It is discarded, and the region is requested again, which also covers a
-    // server that answered both requests with one update.
-    let ambiguous = false;
-    let skipping: number | null = null;
-    let reRequested = false;
-    const request = () =>
+
+    const sendProbe = () =>
+      this.send(framebufferUpdateRequest(false, probeRect.x, probeRect.y, probeRect.width, probeRect.height), () => {
+        this.requestsWritten++;
+        written++;
+        probesSent++;
+        if (fromOffset === Infinity) {
+          fromOffset = this.stream.bytesReceived;
+          writtenAt = this.now();
+        }
+      }, writes.signal);
+
+    const sendFresh = () =>
       this.send(framebufferUpdateRequest(false, r.x, r.y, r.width, r.height), () => {
         this.requestsWritten++;
         written++;
-        lastWriteOffset = this.stream.bytesReceived;
-        if (fromOffset !== Infinity) return;
-        fromOffset = lastWriteOffset;
-        writtenAt = this.now();
-        ambiguous = this.incrementalOutstanding || this.strayPending;
+        freshWritten = true;
+        freshOffset = this.stream.bytesReceived;
+        if (fromOffset === Infinity) {
+          fromOffset = freshOffset;
+          writtenAt = this.now();
+        }
       }, writes.signal);
+
     return this.wait<void>(signal, deadline, () =>
       new RfbError('TIMEOUT', 'frame_refresh', `the VNC server did not refresh the screen within ${Math.round(deadline)} ms`,
         { covered: Math.round(coverage.fraction() * 1000) / 1000, region: r }),
     (done, fail) => {
-      request().catch(fail);
+      // Take ownership of any outstanding incremental or stray replies synchronously before writing.
+      initialToSkip = (this.incrementalOutstanding ? 1 : 0) + this.strayCount;
+      toSkip = initialToSkip;
+      this.strayCount = 0;
+      if (toSkip > 0) sendProbe().catch(fail);
+      else sendFresh().catch(fail);
+
       return {
-        begin: (offset) => { if (ambiguous && skipping === null && offset >= fromOffset) skipping = offset; },
-        rect: (rect, offset) => { if (offset >= fromOffset && offset !== skipping) coverage.add(rect); },
+        begin: () => { currentRects = []; },
+        rect: (rect) => { currentRects.push(rect); },
         end: (pixels, offset) => {
-          if (offset < fromOffset) {
-            // Started before the write: the answer to whatever was outstanding. A metadata-only
-            // update (a −308 sent on its own) is not that answer; its pixels may still follow.
-            if (pixels) ambiguous = false;
+          // A metadata-only update (e.g. a standalone -308) neither drains a stale pixel reply nor
+          // satisfies a refresh.
+          if (!pixels) return;
+          if (offset >= fromOffset) received++;
+          // Still draining stale replies from before this refresh (whether an update began before
+          // or after our first write).
+          if (toSkip > 0) {
+            toSkip--;
+            if (toSkip > 0) sendProbe().catch(fail);
+            else if (!freshWritten) sendFresh().catch(fail);
             return;
           }
-          if (offset === skipping) {
-            skipping = null;
-            // Metadata only: still ambiguous, so the next update is the one skipped.
-            if (!pixels) return;
-            ambiguous = false;
-            reRequested = true;
-            request().catch(fail);
+          // Fresh phase: only updates that began after the real region request was written count.
+          if (!freshWritten || offset < freshOffset) return;
+          // Ignore a leftover 1×1 probe reply that arrived after sendFresh() was written.
+          if (probesSent > 0 && currentRects.length === 1 && isProbeRect(currentRects[0]!)) {
+            probesSent--;
             return;
           }
+          for (const rect of currentRects) coverage.add(rect);
           if (coverage.complete()) {
             const sample = this.now() - writtenAt;
             this.measuredRefreshMs = 0.7 * this.measuredRefreshMs + 0.3 * sample;
             completed = true;
-            // A second request whose answer cannot be this update (it began before that request was
-            // written) is still owed: the next refreshed capture must not take it as its own.
-            if (reRequested && written === 2 && offset < lastWriteOffset) this.markStray(lastWriteOffset);
-            else this.strayPending = false;
             done();
           }
         },
         resize: () => fail(new Restart()),
         cleanup: () => {
           writes.abort();
-          // Cancelled, timed out or restarted after a request went out: its answer may still come.
-          if (!completed && written > 0) this.markStray(fromOffset);
+          // Cancelled, timed out or restarted: any uncollected replies (existing strays plus
+          // requests this refresh actually wrote, minus pixel updates already received) remain in flight.
+          if (!completed) {
+            const uncollected = Math.max(0, initialToSkip + written - received);
+            if (uncollected > 0) this.markStray(uncollected, fromOffset === Infinity ? this.stream.bytesReceived : fromOffset);
+          }
         },
       };
     });
   }
 
-  private markStray(from: number): void {
-    this.strayFrom = this.strayPending ? Math.min(this.strayFrom, from) : from;
-    this.strayPending = true;
+  private markStray(count: number, from: number): void {
+    this.strayFrom = this.strayCount > 0 ? Math.min(this.strayFrom, from) : from;
+    this.strayCount += count;
   }
 
   /** Registers an update listener until it settles; handles abort, timeout and connection loss. */
@@ -551,8 +581,8 @@ export class RfbConnection {
     if (pixels) {
       this.seq_++;
       this.confirmedAt = this.now();
-      // Pixels while no refreshed capture runs: an answer nobody collected has now arrived.
-      if (this.strayPending && this.activeRefreshed === 0 && offset >= this.strayFrom) this.strayPending = false;
+      // Pixels while no refreshed capture runs: one answer nobody collected has now arrived.
+      if (this.strayCount > 0 && this.activeRefreshed === 0 && offset >= this.strayFrom) this.strayCount--;
     }
     if (!this.ready && this.epochCoverage.complete()) this.ready = true;
     this.incrementalOutstanding = false;
