@@ -104,7 +104,15 @@ export class VncTargetBackend implements TargetBackend {
       write: (text, signal) => this.writeClipboard(text, signal),
     };
     const displays: DisplaysFacet = { layout: () => this.layout() };
-    const signalFacet: SignalFacet = { picture: async () => this.picture() };
+    const signalFacet: SignalFacet = {
+      picture: async () => this.picture(),
+      // One press of F15, which applications ignore; never Space or Enter, never repeated (§6.5).
+      wake: async (signal) => {
+        await this.key({ code: 'F15', down: true }, signal);
+        await this.key({ code: 'F15', down: false }, cleanupSignal());
+        return { sent: 'F15' };
+      },
+    };
     this.facets = { screen, keyboard, pointer, clipboard, displays, signal: signalFacet };
   }
 

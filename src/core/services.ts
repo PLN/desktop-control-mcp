@@ -1,11 +1,8 @@
 // Clipboard, power and media services (§4.5): thin wrappers that add size limits, charset handling
-// and CAPABILITY_UNAVAILABLE. Arm gates are the router's job, not theirs. Keep-awake (§6.6) is a
-// Phase 1b deliverable; until then its service reports itself disabled.
+// and CAPABILITY_UNAVAILABLE. Arm gates are the router's job, not theirs.
 import type { Clock } from '../api/common.js';
 import type { ClipboardFacet, MediaFacet, MediaImage, MediaState, PowerAction, PowerFacet, PowerReading } from '../api/facets.js';
-import type {
-  ClipboardService, KeepAwake, KeepAwakeOptions, KeepAwakeState, KeyboardService, MediaService, PowerService,
-} from '../api/services.js';
+import type { ClipboardService, KeyboardService, MediaService, PowerService } from '../api/services.js';
 import { err } from './errors.js';
 
 export const MAX_CLIPBOARD_CHARS = 256 * 1024;
@@ -99,14 +96,4 @@ export class MediaServiceImpl implements MediaService {
     if (!f) throw err('CAPABILITY_UNAVAILABLE', 'this target has no virtual media', { target: this.target, cause: 'no_facet' });
     return f;
   }
-}
-
-/** Keep-awake arrives in Phase 1b (§6.6, §15.2). Until then it is reported as disabled. */
-export class KeepAwakeUnavailable implements KeepAwake {
-  constructor(private readonly target: string) {}
-  start(_options: KeepAwakeOptions): KeepAwakeState {
-    throw err('CAPABILITY_UNAVAILABLE', 'keep-awake is not part of this build yet', { target: this.target, cause: 'no_facet', input: 'not_sent' });
-  }
-  stop(): KeepAwakeState { return this.state(); }
-  state(): KeepAwakeState { return { enabled: false, actions: 0, lastAction: null }; }
 }

@@ -69,6 +69,15 @@ export interface Shot {
   picture: PictureReading;
   freshness: Freshness;
 }
+export interface PixelsOptions {
+  /**
+   * Refuse a rectangle larger than this many pixels with OCR_REGION_TOO_LARGE, before the capture
+   * when its size is known by then (a configured display, a connected framebuffer).
+   */
+  maxPixels?: number;
+  /** false: return a record without storing it (polling); store it later with remember(). Default true. */
+  register?: boolean;
+}
 export interface DisplayLayout {
   list: readonly DisplayRect[];
   origin: 'backend' | 'config' | 'single';
@@ -83,7 +92,12 @@ export interface FramePipeline {
    * Source-resolution pixels of a display or region, for OCR. Registers an 'ocr' frame whose image
    * pixels are those pixels, so positions found in them can be clicked by frameId.
    */
-  pixels(session: Session, req: ShotRequest, signal: AbortSignal): Promise<{ image: RawImage; record: FrameRecord }>;
+  pixels(session: Session, req: ShotRequest, signal: AbortSignal, opts?: PixelsOptions): Promise<{ image: RawImage; record: FrameRecord }>;
+  /**
+   * Stores a record that pixels() made with `register: false`, after the same staleness checks as
+   * any other frame: FRAME_STALE or SESSION_LOST when the screen it addressed is gone.
+   */
+  remember(record: FrameRecord): void;
   /** Image pixel to source pixel. Throws FRAME_UNKNOWN, FRAME_STALE or INVALID_ARGUMENT (outside the image). */
   toSource(session: Session, at: Point, frameId?: string): { source: Point; record: FrameRecord };
   rectToSource(session: Session, rect: Rect, frameId?: string): { source: Rect; record: FrameRecord };
@@ -238,6 +252,44 @@ export interface KeepAwake {
   start(options: KeepAwakeOptions): KeepAwakeState;
   stop(): KeepAwakeState;
   state(): KeepAwakeState;
+}
+
+/* ---- OCR (§6.4) -------------------------------------------------------------------------- */
+
+export interface OcrWord {
+  text: string;
+  /** Tesseract's confidence, 0..100. */
+  conf: number;
+  /** Pixels of the image that was recognised. */
+  box: Rect;
+  /** Words with equal line keys stand on one line, in reading order. */
+  line: string;
+}
+export interface OcrResult {
+  /** Plain text: words joined by spaces, lines by newlines. At most 64 KiB. */
+  text: string;
+  /** At most 2000 words. */
+  words: OcrWord[];
+  langs: readonly string[];
+  engine: 'host' | 'test';
+  durationMs: number;
+  /** The text or the word list was cut at its cap. */
+  truncated: boolean;
+}
+export interface OcrService {
+  /** False when tesseract was not found or DCM_OCR_ENGINE=off. */
+  readonly available: boolean;
+  readonly engine: 'host' | 'test' | 'off';
+  /** Languages the engine has. */
+  readonly langs: readonly string[];
+  /** Languages used when a call names none (DCM_OCR_LANGS, default eng). */
+  readonly defaultLangs: readonly string[];
+  /** DCM_OCR_MAX_PIXELS: the largest rectangle one call recognises. */
+  readonly maxPixels: number;
+  /** One recognition at a time per process. OCR_UNAVAILABLE, OCR_TIMEOUT. */
+  recognize(image: RawImage, opts: { langs?: readonly string[] }, signal: AbortSignal): Promise<OcrResult>;
+  /** Kills running recognitions (shutdown). */
+  shutdown(): void;
 }
 
 /* ---- Status (§4.4) ------------------------------------------------------------------------ */

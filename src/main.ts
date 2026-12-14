@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-// Entry point (§11.2): serve (default), tools, check [--probe], call --local <tool> [json].
+// Entry point (§11.2): serve (default), tools, check [--probe], call <tool> [json], call --local <tool> [json].
 import { writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
-import type { ToolResult } from './api/frontend.js';
+import { runCallHttp } from './cli/call.js';
 import { runCheck } from './cli/check.js';
 import { runCallLocal, runTools } from './cli/local.js';
-import { buildCore, createServer, SERVER_NAME, SERVER_VERSION } from './compose.js';
+import { buildCore, createServer, openCore, SERVER_NAME, SERVER_VERSION } from './compose.js';
+import { resolveBearer } from './core/bearer.js';
 import { ConfigError } from './core/errors.js';
+import { ProcessRedactor } from './core/redact.js';
 
 const USAGE = `Usage: ${SERVER_NAME} [command]
 
@@ -15,10 +17,30 @@ Commands:
   tools [--json]              List the tools this configuration exposes, per transport ceiling
   check [--probe]             Validate the registry and print the target table; --probe adds the
                               passive probe of each target (no login, no stream, no input)
+  call <tool> [json]          Call a tool on a running HTTP server (--url or DCM_URL; the bearer from
+                              DCM_HTTP_BEARER_FILE, the credential dcm-http-bearer or DCM_HTTP_BEARER)
+                              [--session <file>] [--json] [--out <file>]
   call --local <tool> [json]  Run one stateless tool in this process [--json] [--out <file>]
 
 Configuration comes from the environment: DCM_TARGETS_FILE or DCM_TARGETS, DCM_STDIO_ARM, DCM_CLI_ARM,
-DCM_LOG_LEVEL, DCM_LOG_FORMAT, DCM_TOOL_TIMEOUT_MS, DCM_MAX_FRAMEBUFFER_PIXELS, DCM_PACKS.`;
+DCM_HTTP_PORT, DCM_HTTP_HOST, DCM_HTTP_ARM, DCM_HTTP_ALLOWED_ORIGINS, DCM_HTTP_MAX_SESSIONS,
+DCM_HTTP_TLS_CERT_FILE, DCM_HTTP_TLS_KEY_FILE, DCM_OCR_ENGINE, DCM_OCR_LANGS, DCM_OCR_TIMEOUT_MS,
+DCM_OCR_MAX_PIXELS, DCM_OCR_TESSERACT_BIN, DCM_LOG_LEVEL, DCM_LOG_FORMAT, DCM_TOOL_TIMEOUT_MS,
+DCM_MAX_FRAMEBUFFER_PIXELS, DCM_PACKS.`;
+
+/** Writes images to --out; a second image goes to <name>-1.<ext>, and so on. */
+function imageWriter(outFile: string | undefined) {
+  return async (images: readonly { data: Uint8Array }[]): Promise<string[]> => {
+    if (!outFile || !images.length) return [];
+    const written: string[] = [];
+    for (const [i, img] of images.entries()) {
+      const path = i === 0 ? outFile : outFile.replace(/(\.[a-z]+)?$/i, `-${i}$1`);
+      await writeFile(path, img.data);
+      written.push(path);
+    }
+    return written;
+  };
+}
 
 const out = (line: string) => process.stdout.write(line + '\n');
 
@@ -48,6 +70,8 @@ async function main(argv: string[]): Promise<number> {
       json: { type: 'boolean' },
       local: { type: 'boolean' },
       out: { type: 'string' },
+      url: { type: 'string' },
+      session: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
       version: { type: 'boolean' },
     },
@@ -59,8 +83,12 @@ async function main(argv: string[]): Promise<number> {
     case 'serve':
       return serve();
     case 'tools': {
-      const core = buildCore();
-      return runTools({ router: core.router, env: process.env, json: values.json ?? false, out });
+      const core = await openCore();
+      try {
+        return runTools({ router: core.router, env: process.env, json: values.json ?? false, out });
+      } finally {
+        await core.shutdown();
+      }
     }
     case 'check': {
       const core = buildCore();
@@ -71,26 +99,25 @@ async function main(argv: string[]): Promise<number> {
       }
     }
     case 'call': {
-      if (!values.local) {
-        throw new ConfigError('call: talking to a running server needs the mcp-http transport, which is not part of this build yet; use call --local for a stateless tool');
-      }
       const [tool, args] = rest;
+      if (!values.local) {
+        if (!tool) throw new ConfigError('call: name a tool (desktop-control-mcp tools lists them)');
+        const url = values.url ?? process.env.DCM_URL;
+        if (!url) throw new ConfigError('call: name the server with --url or DCM_URL (for example http://127.0.0.1:8770/mcp), or use call --local');
+        const bearer = resolveBearer(process.env, new ProcessRedactor(), (m) => process.stderr.write(`${SERVER_NAME}: ${m}\n`), 'call');
+        return runCallHttp({
+          url, bearer: bearer.reveal(), tool, args, sessionFile: values.session, json: values.json ?? false, out,
+          writeImages: imageWriter(values.out), clientVersion: SERVER_VERSION,
+        });
+      }
+      if (values.session || values.url) throw new ConfigError('call --local runs in this process: --url and --session do not apply');
       if (!tool) throw new ConfigError('call --local: name a tool (desktop-control-mcp tools lists them)');
-      const core = buildCore();
-      const outFile = values.out;
+      const core = await openCore();
+      const writeImages = imageWriter(values.out);
       try {
         return await runCallLocal({
           router: core.router, env: process.env, tool, args, json: values.json ?? false, out,
-          writeImages: async (r: ToolResult) => {
-            if (!outFile || !r.images?.length) return [];
-            const written: string[] = [];
-            for (const [i, img] of r.images.entries()) {
-              const path = i === 0 ? outFile : outFile.replace(/(\.[a-z]+)?$/i, `-${i}$1`);
-              await writeFile(path, img.data);
-              written.push(path);
-            }
-            return written;
-          },
+          writeImages: (r) => writeImages(r.images ?? []),
         });
       } finally {
         await core.shutdown();

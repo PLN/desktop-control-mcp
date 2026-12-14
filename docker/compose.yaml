@@ -1,0 +1,36 @@
+# Example deployment (§11.3). From the repository root:
+#   mkdir -p docker/secrets && head -c 30 /dev/urandom | base64 | tr '/+=' '___' > docker/secrets/dcm-http-bearer
+#   chmod 600 docker/secrets/dcm-http-bearer && sudo chown 1000 docker/secrets/dcm-http-bearer
+#   cp your-targets.json docker/targets.json
+#   docker compose -f docker/compose.yaml up -d
+# The container runs as uid 1000 (node) on a read-only root with every capability dropped.
+services:
+  desktop-control-mcp:
+    image: desktop-control-mcp:local
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    environment:
+      DCM_HTTP_PORT: "8770"
+      DCM_HTTP_BEARER_FILE: /run/secrets/dcm-http-bearer
+      DCM_TARGETS_FILE: /config/targets.json
+      # Look only until you decide otherwise: comma-separated input, clipboard, media, power.
+      DCM_HTTP_ARM: ""
+    secrets: [dcm-http-bearer]
+    volumes:
+      - ./targets.json:/config/targets.json:ro
+      - dcm-data:/data
+    # Loopback only; put a TLS proxy in front, or set DCM_HTTP_TLS_CERT_FILE and DCM_HTTP_TLS_KEY_FILE.
+    ports: ["127.0.0.1:8770:8770"]
+    restart: unless-stopped
+
+secrets:
+  dcm-http-bearer:
+    file: ./secrets/dcm-http-bearer
+
+volumes:
+  dcm-data:

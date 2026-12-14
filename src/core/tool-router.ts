@@ -6,9 +6,10 @@ import type {
   FleetHandle, FleetView, PromptDefinition, PromptDescriptor, PromptResult, Session, SessionInit, ToolCall,
   ToolDefinition, ToolDescriptor, ToolPack, ToolResult, ToolRouter,
 } from '../api/frontend.js';
-import type { TargetStatus } from '../api/services.js';
+import type { OcrService, TargetStatus } from '../api/services.js';
 import { checkGates, isListed, satisfiesAll } from './arm.js';
 import { err, formatError, toControlError, withDefaults } from './errors.js';
+import { unavailableOcr } from './ocr/tesseract.js';
 import { scrubValue } from './redact.js';
 import type { Registry } from './registry.js';
 import { SessionImpl } from './session.js';
@@ -24,7 +25,8 @@ export interface RouterOptions {
   log: Logger;
   redactor: Redactor;
   clock: Clock;
-  ocr?: { available: boolean; langs: readonly string[] };
+  /** The process OCR engine; without one, OCR tools are not listed (§6.4). */
+  ocr?: OcrService;
   defaultTimeoutMs?: number;
   logInputText?: boolean;
 }
@@ -39,15 +41,17 @@ export class ToolRouterImpl implements ToolRouter {
   private closing = false;
   private readonly shutdownCtl = new AbortController();
   private inFlight = 0;
+  readonly ocr: OcrService;
 
   constructor(private readonly o: RouterOptions) {
+    this.ocr = o.ocr ?? unavailableOcr();
     this.fleet = {
       defaultTarget: o.registry.default,
       targets: [...o.registry.targets.values()].map((t) => ({
         name: t.name, backend: t.plugin.id, capabilities: t.capabilities, arm: t.arm, transport: t.transport,
         ...(t.config.description !== undefined ? { description: t.config.description } : {}),
       })),
-      ocr: o.ocr ?? { available: false, langs: [] },
+      ocr: { available: this.ocr.available, langs: this.ocr.langs },
     };
     this.tools = o.packs.flatMap((p) => p.tools(this.fleet));
     for (const t of this.tools) {
@@ -57,6 +61,7 @@ export class ToolRouterImpl implements ToolRouter {
     this.prompts = o.packs.flatMap((p) => p.prompts?.(this.fleet) ?? []);
     this.fleetHandle = {
       view: this.fleet,
+      ocr: this.ocr,
       status: (session, names, signal) => this.fleetStatus(session, names, signal),
     };
   }
@@ -115,14 +120,18 @@ export class ToolRouterImpl implements ToolRouter {
         // §4.2: TargetLock first, connectivity next (outside the gate), then the queue.
         const holder = runtime.lock.holder();
         if (holder) throw busyLocked(runtime.name, holder.name, this.o.clock.now() - holder.since);
-        const release = await runtime.acquire(callSignal);
+        // Keep-awake steps aside from here on, before this call waits for anything (§6.6).
+        const inputDone = runtime.inputCallStarted();
+        let release: (() => void) | null = null;
         try {
+          release = await runtime.acquire(callSignal);
           // Input is bound to the connection it was admitted on: a lost connection cancels it.
           const opSignal = AbortSignal.any([callSignal, runtime.live()]);
           const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, signal: opSignal, log: this.o.log };
           result = await runtime.gate.run(session, tool.name, () => { entered = true; return tool.run(parsed, call); }, opSignal);
         } finally {
-          release();
+          release?.();
+          inputDone();
         }
       } else {
         const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, signal: callSignal, log: this.o.log };

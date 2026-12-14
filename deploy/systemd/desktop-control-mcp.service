@@ -1,0 +1,50 @@
+# desktop-control-mcp as a hardened systemd service (§11.3), serving MCP over HTTP.
+#   Install the built package at /opt/desktop-control-mcp (dist/, node_modules/, package.json).
+#   /etc/desktop-control-mcp/targets.json    the registry (not a secret)
+#   /etc/desktop-control-mcp/env             optional: DCM_HTTP_ARM=..., DCM_HTTP_PORT=..., ...
+#   /etc/desktop-control-mcp/credentials/    one file per secret, readable by root only; each is
+#                                            passed in with LoadCredential= and named in the registry
+#                                            as "...Credential": "<name>"
+[Unit]
+Description=Desktop Control MCP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node /opt/desktop-control-mcp/dist/main.js serve
+Environment=NODE_ENV=production
+Environment=DCM_HTTP_PORT=8770
+Environment=DCM_TARGETS_FILE=/etc/desktop-control-mcp/targets.json
+EnvironmentFile=-/etc/desktop-control-mcp/env
+# The HTTP bearer; add one LoadCredential= line per target secret.
+LoadCredential=dcm-http-bearer:/etc/desktop-control-mcp/credentials/dcm-http-bearer
+
+DynamicUser=yes
+StateDirectory=desktop-control-mcp
+WorkingDirectory=%S/desktop-control-mcp
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+UMask=0077
+# One 1920x1080 target holds about 8 MB; raise for large or many framebuffers (§11.3).
+MemoryMax=1G
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

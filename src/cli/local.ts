@@ -17,6 +17,7 @@ export function runTools(input: ToolsInput): number {
   const ceilings = [
     { transport: 'mcp-stdio', ceiling: parseCeiling(env.DCM_STDIO_ARM, ALL_GATES, 'DCM_STDIO_ARM') },
     { transport: 'cli', ceiling: parseCeiling(env.DCM_CLI_ARM, ALL_GATES, 'DCM_CLI_ARM') },
+    ...(env.DCM_HTTP_PORT ? [{ transport: 'mcp-http', ceiling: parseCeiling(env.DCM_HTTP_ARM, [], 'DCM_HTTP_ARM') }] : []),
   ];
   const report = ceilings.map(({ transport, ceiling }) => {
     const s = router.openSession({ transport, ceiling });

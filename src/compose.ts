@@ -3,17 +3,26 @@ import type { BackendPlugin } from './api/backend.js';
 import { API_VERSION } from './api/index.js';
 import type { Logger } from './api/common.js';
 import type { AccessTransport, RunningTransport, ToolPack } from './api/frontend.js';
+import type { SecretSpec } from './api/backend.js';
+import type { OcrService } from './api/services.js';
 import { vncBackend } from './backends/vnc/index.js';
 import { systemClock } from './core/clock.js';
 import { ConfigError } from './core/errors.js';
 import { decodeImage } from './core/frames/encode.js';
 import { LAYOUTS } from './core/keys/layouts/index.js';
 import { createLogger } from './core/log.js';
+import { createOcrService, parseOcrConfig } from './core/ocr/tesseract.js';
 import { ProcessRedactor } from './core/redact.js';
 import { loadRegistry, type Registry } from './core/registry.js';
+import { loadSecret, SecretValue } from './core/secrets.js';
 import { TargetRuntimeImpl } from './core/target-runtime.js';
 import { ToolRouterImpl } from './core/tool-router.js';
+import { clipboardPack } from './frontends/packs/clipboard.js';
 import { corePack } from './frontends/packs/core.js';
+import { guidesPack } from './frontends/packs/guides.js';
+import { keepAwakePack } from './frontends/packs/keep-awake.js';
+import { visionPack } from './frontends/packs/vision.js';
+import { mcpHttp } from './frontends/transports/mcp-http.js';
 import { mcpStdio } from './frontends/transports/mcp-stdio.js';
 
 export const SERVER_NAME = 'desktop-control-mcp';
@@ -22,8 +31,8 @@ export const SERVER_VERSION = '0.1.0';
 export const DEFAULT_MAX_FRAMEBUFFER_PIXELS = 33_177_600;
 
 export const builtinBackends: readonly BackendPlugin<any>[] = [vncBackend];
-export const builtinTransports: readonly AccessTransport<any>[] = [mcpStdio];
-export const builtinPacks: readonly ToolPack[] = [corePack];
+export const builtinTransports: readonly AccessTransport<any>[] = [mcpHttp, mcpStdio];
+export const builtinPacks: readonly ToolPack[] = [corePack, visionPack, keepAwakePack, clipboardPack, guidesPack];
 
 export interface Core {
   readonly log: Logger;
@@ -31,6 +40,7 @@ export interface Core {
   readonly registry: Registry;
   readonly runtimes: ReadonlyMap<string, TargetRuntimeImpl>;
   readonly router: ToolRouterImpl;
+  readonly ocr: OcrService;
   shutdown(): Promise<void>;
 }
 
@@ -42,6 +52,8 @@ export interface CoreOptions {
   backends?: readonly BackendPlugin<any>[];
   transports?: readonly AccessTransport<any>[];
   packs?: readonly ToolPack[];
+  /** The OCR engine. buildCore without one has none; openCore probes DCM_OCR_* for it. */
+  ocr?: OcrService;
 }
 
 /** A plugin written against another contract version is refused at startup, with one line. */
@@ -74,16 +86,27 @@ function selectPacks(env: NodeJS.ProcessEnv, available: readonly ToolPack[]): re
   return out;
 }
 
-/** Registry, runtimes and router. Opens no connection. */
-export function buildCore(opts: CoreOptions = {}): Core {
-  const env = opts.env ?? process.env;
+type Logging = { log: ReturnType<typeof createLogger>; redactor: ProcessRedactor };
+
+function makeLogging(env: NodeJS.ProcessEnv, write: ((line: string) => void) | undefined): Logging {
   const redactor = new ProcessRedactor();
   const log = createLogger({
     ...(env.DCM_LOG_LEVEL !== undefined ? { level: env.DCM_LOG_LEVEL } : {}),
     ...(env.DCM_LOG_FORMAT !== undefined ? { format: env.DCM_LOG_FORMAT } : {}),
     redactor,
-    ...(opts.write ? { write: opts.write } : {}),
+    ...(write ? { write } : {}),
   });
+  return { log, redactor };
+}
+
+/** Registry, runtimes and router. Opens no connection. */
+export function buildCore(opts: CoreOptions = {}): Core {
+  return build(opts, makeLogging(opts.env ?? process.env, opts.write));
+}
+
+function build(opts: CoreOptions, logging: Logging): Core {
+  const env = opts.env ?? process.env;
+  const { log, redactor } = logging;
   const maxPixels = positiveInt(env, 'DCM_MAX_FRAMEBUFFER_PIXELS', DEFAULT_MAX_FRAMEBUFFER_PIXELS);
   const toolTimeout = positiveInt(env, 'DCM_TOOL_TIMEOUT_MS', 60_000);
   const backends = opts.backends ?? builtinBackends;
@@ -109,18 +132,38 @@ export function buildCore(opts: CoreOptions = {}): Core {
   const router = new ToolRouterImpl({
     registry, runtimes, packs, log, redactor, clock: systemClock, defaultTimeoutMs: toolTimeout,
     logInputText: env.DCM_LOG_INPUT_TEXT === '1',
+    ...(opts.ocr ? { ocr: opts.ocr } : {}),
   });
   return {
-    log, redactor, registry, runtimes, router,
+    log, redactor, registry, runtimes, router, ocr: router.ocr,
     async shutdown() {
       // Order (§4.1): admit nothing new and abort what is in flight; close sessions, whose releases
       // queue behind their running calls; then each target lets its running input call finish its
       // own key-ups, releases what is still held and disconnects, within one 2 s budget.
       router.beginShutdown();
       router.closeAll();
+      router.ocr.shutdown();
       await Promise.all([...runtimes.values()].map((rt) => rt.shutdown().catch((e) => log.warn('shutdown failed', { target: rt.name, error: e }))));
     },
   };
+}
+
+/**
+ * buildCore with the OCR engine probed (§6.4): DCM_OCR_* is validated first, then `tesseract` is
+ * asked for its version and languages, at most 2 s. Used by serve, tools and call --local.
+ */
+export async function openCore(opts: CoreOptions = {}): Promise<Core> {
+  if (opts.ocr) return buildCore(opts);
+  const env = opts.env ?? process.env;
+  const cfg = parseOcrConfig(env);
+  const logging = makeLogging(env, opts.write);
+  const ocr = await createOcrService(cfg, logging.log);
+  try {
+    return build({ ...opts, ocr }, logging);
+  } catch (e) {
+    ocr.shutdown();
+    throw e;
+  }
 }
 
 export interface RunningServer {
@@ -134,22 +177,29 @@ export interface RunningServer {
 /** buildCore, then every enabled transport. */
 export async function createServer(opts: CoreOptions = {}): Promise<RunningServer> {
   const env = opts.env ?? process.env;
-  const core = buildCore(opts);
+  const core = await openCore(opts);
   const warn = (m: string) => core.log.warn(m);
+  const secret = (spec: SecretSpec | { env: string }, label: string) => {
+    if ('env' in spec) {
+      const v = env[spec.env];
+      if (!v) throw new ConfigError(`${spec.env} is empty`);
+      core.redactor.add(v);
+      return new SecretValue(v, label);
+    }
+    return loadSecret(spec, label, label, core.redactor, warn, env);
+  };
   const transports = opts.transports ?? builtinTransports;
   checkApiVersion('transport', transports);
   const enabled: { t: AccessTransport<any>; config: unknown }[] = [];
   for (const t of transports) {
     const config = t.parseConfig(env, {
-      secret: () => { throw new ConfigError(`${t.id}: secrets are not supported by this transport`); },
+      secret,
       warn,
     });
     if (config !== null) enabled.push({ t, config });
   }
   if (enabled.length === 0) {
-    throw new ConfigError(env.DCM_HTTP_PORT
-      ? 'DCM_HTTP_PORT is set, but the HTTP transport is not part of this build yet; unset it to serve MCP on stdio'
-      : 'no access transport is enabled');
+    throw new ConfigError('no access transport is enabled');
   }
   const running: RunningTransport[] = [];
   for (const { t, config } of enabled) {

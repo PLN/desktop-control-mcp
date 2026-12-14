@@ -6,3 +6,4 @@ dist/
 .env.*
 /build/
 /coverage/
+/THIRD-PARTY-NOTICES.txt

@@ -223,6 +223,16 @@ export class MockRfbServer {
     })));
   }
 
+  /** ServerCutText (type 3) with Latin-1 text, to every client. */
+  sendCutText(text: string): void {
+    const body = Buffer.from(text, 'latin1');
+    this.sendRaw(Buffer.concat([Buffer.from([3, 0, 0, 0]), u32(body.length), body]));
+  }
+
+  cuts(): string[] {
+    return this.messages.filter((m): m is Extract<ClientMessage, { type: 'cut' }> => m.type === 'cut').map((m) => m.text);
+  }
+
   /** Raw bytes to every client (faults: unknown message types, partial rectangles). */
   sendRaw(bytes: Uint8Array): void {
     for (const c of this.sockets) c.sock.write(bytes);

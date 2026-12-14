@@ -5,17 +5,18 @@ import type { BackendProbe, Capability, TargetBackend } from '../api/backend.js'
 import type { Clock, Gate, Logger, Redactor } from '../api/common.js';
 import type { ErrorBody } from '../api/errors.js';
 import type { PointerButton, PointerMode, PointerModeState } from '../api/facets.js';
-import type { Session, TargetHandle } from '../api/frontend.js';
+import type { Session, TargetHandle, TargetOptions } from '../api/frontend.js';
 import type { DomCode } from '../api/keys.js';
 import type { TargetStatus } from '../api/services.js';
 import { abortedError, err, toControlError, type ControlError } from './errors.js';
 import { FramePipelineImpl } from './frames/pipeline.js';
 import { InputGateImpl, type ReleaseResult } from './input-gate.js';
+import { KeepAwakeImpl } from './keep-awake.js';
 import { LAYOUTS } from './keys/layouts/index.js';
 import { KeyboardServiceImpl } from './keys/service.js';
 import { PointerAdapterImpl } from './pointer/adapter.js';
 import type { RegistryTarget, TargetConfig } from './registry.js';
-import { ClipboardServiceImpl, KeepAwakeUnavailable, MediaServiceImpl, PowerServiceImpl } from './services.js';
+import { ClipboardServiceImpl, MediaServiceImpl, PowerServiceImpl } from './services.js';
 import { buildStatus } from './status.js';
 import { TargetLockImpl } from './target-lock.js';
 
@@ -55,7 +56,8 @@ export class TargetRuntimeImpl implements TargetHandle {
   readonly clipboard: ClipboardServiceImpl;
   readonly power: PowerServiceImpl;
   readonly media: MediaServiceImpl;
-  readonly keepAwake: KeepAwakeUnavailable;
+  readonly keepAwake: KeepAwakeImpl;
+  readonly options: TargetOptions;
 
   private gen = 0;
   private epoch_ = 0;
@@ -69,6 +71,9 @@ export class TargetRuntimeImpl implements TargetHandle {
   private backoff: { attempts: number; until: number; error: ControlError } | null = null;
   private probeCache: { at: number; value: BackendProbe } | null = null;
   private shuttingDown = false;
+  /** Tool calls that send input and are running now, and when the last one ended (keep-awake, §6.6). */
+  private inputCalls = 0;
+  private lastInputCallEnd_: number | null = null;
   private shutdownDone: Promise<void> | null = null;
   private readonly shutdownCtl = new AbortController();
   /** Aborts when the current connection is lost: input of one connection is never sent on the next. */
@@ -92,7 +97,9 @@ export class TargetRuntimeImpl implements TargetHandle {
     const unreleased = (ids: readonly string[]) => { for (const id of ids) this.cleanupRecord.add(id); };
     this.frames = new FramePipelineImpl({
       target: this.name, clock, defaults: this.config.screenshot, limitInputPixels: deps.limitInputPixels,
+      configured: this.config.displays, defaultDisplay: this.config.defaultDisplay, log: deps.log,
       screen: () => backend.facets.screen,
+      reported: () => backend.facets.displays?.layout() ?? null,
       acquire: (signal) => this.acquire(signal),
       retryRead: (signal, fn) => this.retryRead(signal, fn),
       generation: () => this.gen,
@@ -118,7 +125,28 @@ export class TargetRuntimeImpl implements TargetHandle {
     this.clipboard = new ClipboardServiceImpl(this.name, clock, () => backend.facets.clipboard, this.keyboard);
     this.power = new PowerServiceImpl(this.name, () => backend.facets.power);
     this.media = new MediaServiceImpl(this.name, () => backend.facets.media);
-    this.keepAwake = new KeepAwakeUnavailable(this.name);
+    this.keepAwake = new KeepAwakeImpl({
+      target: this.name, clock, log: deps.log, capabilities: this.capabilities, gate: this.gate, lock: this.lock,
+      pointer: this.pointer, keyboard: this.keyboard,
+      acquire: (signal) => this.acquire(signal),
+      connected: () => backend.session().state === 'connected',
+      probe: (signal) => this.probe(signal),
+      pointerMode: () => backend.facets.pointer?.mode() ?? null,
+      displays: () => this.frames.displays(),
+      size: () => backend.facets.screen?.size() ?? null,
+      activeInputCalls: () => this.inputCalls,
+      lastInputCallEnd: () => this.lastInputCallEnd_,
+      shutdownSignal: this.shutdownCtl.signal,
+    });
+    const cfg = this.config;
+    this.options = {
+      tolerancePx: cfg.pointer.tolerancePx,
+      settleMs: () => cfg.pointer.settleMs ?? backend.facets.screen?.latencyHintMs ?? 0,
+      fidelity: () => backend.facets.screen?.fidelity ?? 'lossless',
+      ocr: { ...(cfg.ocr?.langs ? { langs: cfg.ocr.langs } : {}), ...(cfg.ocr?.minConf !== undefined ? { minConf: cfg.ocr.minConf } : {}) },
+      canWake: Boolean(backend.facets.signal?.wake),
+      hasPower: Boolean(backend.facets.power),
+    };
 
     backend.on('resize', ({ epoch }) => {
       this.epoch_ = epoch;
@@ -138,6 +166,33 @@ export class TargetRuntimeImpl implements TargetHandle {
 
   armed(gate: Gate, session: Session): boolean {
     return session.ceiling.has(gate) && this.entry.arm.has(gate);
+  }
+
+  /**
+   * A tool call that sends input begins (before it waits for connectivity and its turn). Keep-awake
+   * pauses while any runs and for suspendSeconds after the last one ended (§6.6).
+   */
+  inputCallStarted(): () => void {
+    this.inputCalls++;
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      this.inputCalls--;
+      this.lastInputCallEnd_ = this.deps.clock.now();
+    };
+  }
+
+  /** SignalFacet.wake (§6.5): one harmless key press. The caller holds the InputGate slot. */
+  async wake(signal: AbortSignal): Promise<{ sent: string }> {
+    const facet = this.backend.facets.signal;
+    if (!facet?.wake) {
+      throw err('CAPABILITY_UNAVAILABLE', 'this target has no way to wake its display', { target: this.name, cause: 'no_facet', input: 'not_sent' });
+    }
+    const r = await facet.wake(AbortSignal.any([signal, this.liveCtl.signal]));
+    this.gate.noteInput('keyboard');
+    this.log.info('wake input sent', { target: this.name, sent: r.sent });
+    return r;
   }
 
   /** The reconnect cleanup record: what was held when the connection was lost. */
@@ -393,6 +448,7 @@ export class TargetRuntimeImpl implements TargetHandle {
   shutdown(): Promise<void> {
     this.shutdownDone ??= (async () => {
       this.shuttingDown = true;
+      this.keepAwake.stop();
       this.shutdownCtl.abort(err('SESSION_LOST', 'the server is shutting down', { target: this.name, retryable: false }));
       this.cancelLinger();
       const deadline = this.deps.clock.now() + SHUTDOWN_BUDGET_MS;

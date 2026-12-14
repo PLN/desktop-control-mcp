@@ -1,31 +1,16 @@
 // MCP over stdio (§9.1): one client, one session, for local agent hosts. Enabled when DCM_HTTP_PORT is
 // unset. stdout carries only protocol frames; logs go to stderr.
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import {
-  CallToolRequestSchema, GetPromptRequestSchema, ListPromptsRequestSchema, ListToolsRequestSchema,
-} from '@modelcontextprotocol/sdk/types.js';
 import type { Gate } from '../../api/common.js';
-import type { AccessTransport, FrontendHost, RunningTransport, Session, ToolResult } from '../../api/frontend.js';
+import type { AccessTransport, FrontendHost, RunningTransport, Session } from '../../api/frontend.js';
 import { ALL_GATES, parseCeiling } from '../../core/arm.js';
+import { clientName, createMcpServer } from './mcp-common.js';
+
+export { toMcpResult } from './mcp-common.js';
 
 export interface StdioConfig {
   ceiling: ReadonlySet<Gate>;
-}
-
-/** The MCP content for a ToolResult: the text first, then images; structuredContent alongside. */
-export function toMcpResult(r: ToolResult): {
-  content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[];
-  structuredContent?: Record<string, unknown>;
-  isError?: boolean;
-} {
-  const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [{ type: 'text', text: r.text }];
-  for (const img of r.images ?? []) content.push({ type: 'image', data: Buffer.from(img.data).toString('base64'), mimeType: img.mimeType });
-  return {
-    content,
-    ...(r.structured ? { structuredContent: r.structured } : {}),
-    ...(r.isError ? { isError: true } : {}),
-  };
 }
 
 export const mcpStdio: AccessTransport<StdioConfig> = {
@@ -37,38 +22,16 @@ export const mcpStdio: AccessTransport<StdioConfig> = {
     return { ceiling: parseCeiling(env.DCM_STDIO_ARM, ALL_GATES, 'DCM_STDIO_ARM') };
   },
   async start(config, host: FrontendHost): Promise<RunningTransport> {
-    // The low-level Server: tools are described by our own JSON Schemas, not by zod.
-    const server = new Server(host.serverInfo, { capabilities: { tools: {}, prompts: {} } });
     let session: Session | null = null;
-    const ensure = (): Session => {
+    const ensure = (srv: Server): Session => {
       if (!session) {
-        const client = server.getClientVersion();
-        session = host.router.openSession({
-          transport: 'mcp-stdio', ceiling: config.ceiling,
-          ...(client ? { client: `${client.name} ${client.version}` } : {}),
-        });
+        const client = clientName(srv);
+        session = host.router.openSession({ transport: 'mcp-stdio', ceiling: config.ceiling, ...(client ? { client } : {}) });
       }
       return session;
     };
-    server.oninitialized = () => { ensure(); };
-
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: host.router.listTools(ensure()).map((t) => ({
-        name: t.name,
-        description: t.description,
-        inputSchema: t.inputSchema as { type: 'object'; [k: string]: unknown },
-        annotations: { readOnlyHint: t.readOnly, destructiveHint: t.destructive },
-      })),
-    }));
-    server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
-      const r = await host.router.callTool(ensure(), req.params.name, req.params.arguments ?? {}, extra.signal);
-      return toMcpResult(r);
-    });
-    server.setRequestHandler(ListPromptsRequestSchema, async () => ({ prompts: [...host.router.listPrompts(ensure())] }));
-    server.setRequestHandler(GetPromptRequestSchema, async (req) => {
-      const p = host.router.getPrompt(ensure(), req.params.name, req.params.arguments ?? {});
-      return { ...(p.description ? { description: p.description } : {}), messages: [...p.messages] };
-    });
+    const server = createMcpServer(host, ensure);
+    server.oninitialized = () => { ensure(server); };
 
     let resolveEnded!: () => void;
     const ended = new Promise<void>((r) => { resolveEnded = r; });

@@ -1,0 +1,13 @@
+.git
+.github
+node_modules
+dist
+.test-dist
+test
+docs
+*.log
+.env
+.env.*
+docker/secrets
+docker/targets.json
+THIRD-PARTY-NOTICES.txt

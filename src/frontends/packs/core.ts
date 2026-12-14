@@ -2,43 +2,16 @@
 import type { Session, TargetHandle, ToolCall, ToolDefinition, ToolPack, ToolResult } from '../../api/frontend.js';
 import type { PointerButton } from '../../api/facets.js';
 import type { Point } from '../../api/geometry.js';
-import type { FrameRecord, MoveOutcome, TargetStatus } from '../../api/services.js';
-import { err, isControlError, override } from '../../core/errors.js';
-import { FRAME_ID_PATTERN } from '../../core/frames/frame-store.js';
-import { TARGET_NAME } from '../../core/registry.js';
+import type { FrameRecord, MoveOutcome, Shot, TargetStatus } from '../../api/services.js';
+import { err, isControlError, override, toControlError } from '../../core/errors.js';
+import { isBlankRect } from '../../core/frames/pipeline.js';
 import { f, type Infer } from '../../core/schema.js';
+import {
+  afterInput, COORDS, display, frameId, need, observe, OBSERVE_HINT, observeAfter, regionShape, shotJson, shotLine, shotRequest, target,
+} from './common.js';
 
-const target = f.optional(f.string({ pattern: TARGET_NAME, description: 'Target name; omit for the default target' }));
-const frameId = f.optional(f.string({ pattern: FRAME_ID_PATTERN, description: 'The frame the coordinates refer to; default: your latest screenshot of this target' }));
 const coord = (d: string) => f.optional(f.int({ min: 0, max: 65535, description: d }));
 const button = f.optional(f.literal('left', 'middle', 'right'));
-const COORDS = 'Coordinates are pixels of an image this server returned (its frameId), never screen pixels.';
-
-function need<T>(t: T | null): T {
-  if (t === null) throw new Error('target tool called without a target');
-  return t;
-}
-
-function shotLine(name: string, rec: FrameRecord): string {
-  // A region is described in the caller's terms only: never by its source pixels (§6.1).
-  const what = rec.kind === 'region'
-    ? `a region of display "${rec.display}"`
-    : `display "${rec.display}" (${rec.source.width}x${rec.source.height})`;
-  return `${name}: screenshot of ${what}, shown at ${rec.image.width}x${rec.image.height}.\nMouse x and y are pixels of this image. frameId ${rec.id}`;
-}
-
-/**
- * The second step of a call whose pointer move already went out: its failure is never "not sent"
- * and never retryable, since a retry would move the pointer again (§4.2).
- */
-async function afterMove<T>(moved: boolean, step: () => Promise<T>): Promise<T> {
-  try {
-    return await step();
-  } catch (e) {
-    if (moved && isControlError(e) && e.body.input === 'not_sent') throw override(e, { input: 'sent', retryable: false });
-    throw e;
-  }
-}
 
 /** Image pixels of the given frame for a source position, or null when it is outside that frame. */
 function imagePos(t: TargetHandle, rec: FrameRecord | null, p: Point | null): Point | null {
@@ -119,46 +92,103 @@ const desktopStatus: ToolDefinition<Infer<typeof statusArgs>> = {
 
 const screenshotArgs = f.object({
   target,
-  display: f.optional(f.string({ description: 'A display name, or "all" for the whole framebuffer' })),
-  region: f.optional(f.object({
-    x: f.int({ min: 0 }), y: f.int({ min: 0 }), width: f.int({ min: 1 }), height: f.int({ min: 1 }),
-  }, { description: 'A rectangle in pixels of frameId (or your latest screenshot) to show enlarged' })),
+  display,
+  region: f.optional(f.describe(regionShape, 'A rectangle in pixels of frameId (or your latest screenshot) to show enlarged')),
   frameId,
   maxWidth: f.optional(f.int({ min: 16, max: 4096 })),
   maxHeight: f.optional(f.int({ min: 16, max: 4096 })),
   format: f.optional(f.literal('jpeg', 'png', 'webp')),
   quality: f.optional(f.int({ min: 1, max: 100 })),
+  wake: f.optional(f.boolean({ description: 'When the display is asleep or the picture is black, press one harmless key (F15) and wait up to 7 s for a picture. Needs input armed' })),
 });
-const desktopScreenshot: ToolDefinition<Infer<typeof screenshotArgs>> = {
+type ScreenshotArgs = Infer<typeof screenshotArgs>;
+
+/** How long wake waits for a picture after its one key press (§6.5). */
+export const WAKE_WAIT_MS = 7000;
+const WAKE_POLL_MS = 500;
+const BLACK_NOTE = '\nThe picture is black: the display may be off, asleep, locked out or blanked.';
+
+function screenshotResult(name: string, shot: Shot, extra: Record<string, unknown> = {}, note = ''): ToolResult {
+  let text = shotLine(name, shot.record);
+  if (shot.picture.state === 'blank') text += BLACK_NOTE;
+  return { text: text + note, structured: { ...shotJson(name, shot), ...extra }, images: [shot.image] };
+}
+
+/**
+ * wake (§6.5): only when the capture says the display is asleep or the picture is black. One key
+ * press, never repeated, then a look every 500 ms for up to 7 s, and the screenshot that follows.
+ */
+async function screenshotWithWake(t: TargetHandle, args: ScreenshotArgs, req: ReturnType<typeof shotRequestFull>, call: ToolCall): Promise<ToolResult> {
+  let first: Shot | null = null;
+  let asleep: unknown = null;
+  try {
+    first = await t.frames.shot(call.session, req, call.signal);
+  } catch (e) {
+    const ce = toControlError(e);
+    if (ce.body.code === 'NO_PICTURE' && ce.body.cause === 'host_off') {
+      // Nothing is sent to a machine that is off: no key wakes it.
+      throw override(ce, {
+        situation: `${ce.body.situation}; a key press cannot wake a machine that is off, so nothing was sent`,
+        input: 'not_sent',
+        ...(t.options.hasPower ? { next: [{ tool: 'desktop_power', args: { target: t.name, action: 'on' } }] } : {}),
+      });
+    }
+    if (ce.body.code !== 'NO_PICTURE' || ce.body.cause !== 'display_asleep') throw override(ce, { input: 'not_sent' });
+    asleep = ce;
+  }
+  if (first && first.picture.state !== 'blank') return screenshotResult(t.name, first, { wake: { sent: null, reason: 'the picture was not black' } });
+  if (!t.options.canWake) {
+    if (first) return screenshotResult(t.name, first, { wake: { sent: null, reason: 'this target has no wake input' } }, '\nThis target has no wake input; nothing was sent.');
+    throw asleep;
+  }
+  const started = performance.now();
+  const { sent } = await t.wake(call.signal);
+  return afterInput(true, async () => {
+    const view = shotRequest({ display: args.display, region: args.region, frameId: args.frameId });
+    let woke = false;
+    while (performance.now() - started < WAKE_WAIT_MS) {
+      await new Promise((r) => setTimeout(r, WAKE_POLL_MS));
+      if (call.signal.aborted) break;
+      try {
+        const { image } = await t.frames.pixels(call.session, view, call.signal, { register: false });
+        if (!isBlankRect(image, { x: 0, y: 0, width: image.width, height: image.height })) { woke = true; break; }
+      } catch (e) {
+        const ce = toControlError(e);
+        if (ce.body.code !== 'NO_PICTURE') throw e;
+      }
+    }
+    const shot = await t.frames.shot(call.session, req, call.signal);
+    const afterMs = Math.round(performance.now() - started);
+    const note = woke
+      ? `\nSent ${sent} once to wake the display; a picture arrived after ${(afterMs / 1000).toFixed(1)} s.`
+      : `\nSent ${sent} once to wake the display; the picture was still black after ${WAKE_WAIT_MS / 1000} s (the screen may be locked out or the display off).`;
+    return screenshotResult(t.name, shot, { wake: { sent, woke, afterMs } }, note);
+  });
+}
+
+function shotRequestFull(args: ScreenshotArgs) {
+  return {
+    ...shotRequest({ display: args.display, region: args.region, frameId: args.frameId }),
+    ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
+    ...(args.maxHeight !== undefined ? { maxHeight: args.maxHeight } : {}),
+    ...(args.format !== undefined ? { format: args.format } : {}),
+    ...(args.quality !== undefined ? { quality: args.quality } : {}),
+  };
+}
+
+const desktopScreenshot: ToolDefinition<ScreenshotArgs> = {
   name: 'desktop_screenshot',
-  description: `Take a screenshot. Returns the image and its frameId. ${COORDS} Use region to zoom into part of an earlier screenshot.`,
+  description: `Take a screenshot of a display (or "all"). Returns the image and its frameId. ${COORDS} Use region to zoom into part of an earlier screenshot; wake: true wakes a sleeping display.`,
   input: screenshotArgs, scope: 'target', needs: ['screen'], gates: [], stateless: true, readOnly: true,
-  sendsInput: () => false,
+  argGates: (args) => (args.wake ? ['input'] : []),
+  // wake sends a key: the call then takes the InputGate and pauses keep-awake (§4.2, §6.6).
+  sendsInput: (args) => args.wake === true,
   async run(args, call) {
     const t = need(call.target);
-    const req = {
-      ...(args.display !== undefined ? { display: args.display } : {}),
-      ...(args.region !== undefined ? { region: args.region } : {}),
-      ...(args.frameId !== undefined ? { frameId: args.frameId } : {}),
-      ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
-      ...(args.maxHeight !== undefined ? { maxHeight: args.maxHeight } : {}),
-      ...(args.format !== undefined ? { format: args.format } : {}),
-      ...(args.quality !== undefined ? { quality: args.quality } : {}),
-    };
+    const req = shotRequestFull(args);
+    if (args.wake) return screenshotWithWake(t, args, req, call);
     const shot = await t.frames.shot(call.session, req, call.signal);
-    const rec = shot.record;
-    let text = shotLine(t.name, rec);
-    if (shot.picture.state === 'blank') text += '\nThe picture is black: the display may be off, asleep, locked out or blanked.';
-    return {
-      text,
-      structured: {
-        target: t.name, frameId: rec.id, display: rec.display, kind: rec.kind,
-        image: rec.image, screen: shot.picture.size ?? null,
-        scale: Math.round((rec.source.width / rec.image.width) * 1000) / 1000,
-        freshness: shot.freshness, picture: shot.picture.state,
-      },
-      images: [shot.image],
-    };
+    return screenshotResult(t.name, shot);
   },
 };
 
@@ -169,10 +199,11 @@ const keyArgs = f.object({
   key: f.string({ minLength: 1, maxLength: 64, description: 'A key ("Enter", "F5", "a") or, with action press, a combination ("Ctrl+Alt+Delete")' }),
   action: f.optional(f.literal('press', 'down', 'up')),
   holdMs: f.optional(f.int({ min: 0, max: 5000, description: 'How long a press holds the keys, at most 5000' })),
+  observe,
 });
 const desktopKey: ToolDefinition<Infer<typeof keyArgs>> = {
   name: 'desktop_key',
-  description: 'Press a key or a combination of keys (press, the default), or hold and release one key (down, up). A held key belongs to this session and is released when it ends or goes quiet.',
+  description: `Press a key or a combination of keys (press, the default), or hold and release one key (down, up). A held key belongs to this session and is released when it ends or goes quiet. ${OBSERVE_HINT}`,
   input: keyArgs, scope: 'target', needs: ['keyboard'], gates: ['input'], stateless: false, readOnly: false,
   sendsInput: () => true,
   async run(args, call) {
@@ -180,15 +211,15 @@ const desktopKey: ToolDefinition<Infer<typeof keyArgs>> = {
     const action = args.action ?? 'press';
     if (action === 'press') {
       const r = await t.keyboard.press(args.key, args.holdMs !== undefined ? { holdMs: args.holdMs } : {}, call.signal);
-      return { text: `${t.name}: sent ${r.keys.join('+')} (press and release).`, structured: { target: t.name, action, keys: r.keys } };
+      return observeAfter(args.observe, t, call, { text: `${t.name}: sent ${r.keys.join('+')} (press and release).`, structured: { target: t.name, action, keys: r.keys } });
     }
     if (args.holdMs !== undefined) throw err('INVALID_ARGUMENT', 'holdMs applies to action press only', { cause: 'out_of_range', input: 'not_sent' });
     if (action === 'down') {
       const r = await t.keyboard.down(args.key, call.session, call.signal);
-      return { text: `${t.name}: sent ${r.key} down. It is held by this session until action up, desktop_release_all, or the session ends or goes quiet.`, structured: { target: t.name, action, key: r.key, held: true } };
+      return observeAfter(args.observe, t, call, { text: `${t.name}: sent ${r.key} down. It is held by this session until action up, desktop_release_all, or the session ends or goes quiet.`, structured: { target: t.name, action, key: r.key, held: true } });
     }
     const r = await t.keyboard.up(args.key, call.session, call.signal);
-    return { text: `${t.name}: sent ${r.key} up.`, structured: { target: t.name, action, key: r.key, held: false } };
+    return observeAfter(args.observe, t, call, { text: `${t.name}: sent ${r.key} up.`, structured: { target: t.name, action, key: r.key, held: false } });
   },
 };
 
@@ -199,10 +230,11 @@ const typeArgs = f.object({
   text: f.string({ maxLength: 100_000 }),
   delayMs: f.optional(f.int({ min: 0, max: 1000, description: 'Delay between characters, default 8' })),
   wait: f.optional(f.boolean({ description: 'Wait for queued input to replay (default true)' })),
+  observe,
 });
 const desktopType: ToolDefinition<Infer<typeof typeArgs>> = {
   name: 'desktop_type',
-  description: 'Type text. The whole text is checked first; nothing is sent when any character cannot be typed. The result says "sent": whether it arrived is what a screenshot shows.',
+  description: `Type text. The whole text is checked first; nothing is sent when any character cannot be typed. The result says "sent": whether it arrived is what a screenshot shows. ${OBSERVE_HINT}`,
   input: typeArgs, scope: 'target', needs: ['keyboard'], gates: ['input'], stateless: true, readOnly: false,
   sendsInput: () => true,
   async run(args, call) {
@@ -212,7 +244,7 @@ const desktopType: ToolDefinition<Infer<typeof typeArgs>> = {
       ? `${t.name}: sent ${r.chars} characters.`
       : `${t.name}: queued ${r.chars} characters; done in about ${Math.ceil(r.drainMs / 1000)} s.`;
     for (const w of r.warnings) text += `\nWarning: ${w}`;
-    return { text, structured: { target: t.name, chars: r.chars, delivery: r.delivery, drainMs: r.drainMs, warnings: r.warnings } };
+    return observeAfter(args.observe, t, call, { text, structured: { target: t.name, chars: r.chars, delivery: r.delivery, drainMs: r.drainMs, warnings: r.warnings } }, { drainMs: r.delivery === 'queued' ? r.drainMs : 0 });
   },
 };
 
@@ -224,10 +256,11 @@ const moveArgs = f.object({
   dx: f.optional(f.int({ min: -65535, max: 65535, description: 'Relative move in image pixels of your latest screenshot (or raw counts with strictRelative)' })),
   dy: f.optional(f.int({ min: -65535, max: 65535 })),
   strictRelative: f.optional(f.boolean({ description: 'Only genuine relative device reports; dx and dy are raw counts' })),
+  observe,
 });
 const desktopMouseMove: ToolDefinition<Infer<typeof moveArgs>> = {
   name: 'desktop_mouse_move',
-  description: `Move the pointer to x, y, or by dx, dy. ${COORDS}`,
+  description: `Move the pointer to x, y, or by dx, dy. ${COORDS} ${OBSERVE_HINT}`,
   input: moveArgs, scope: 'target', needs: ['pointer'], gates: ['input'], stateless: false, readOnly: false,
   sendsInput: () => true,
   async run(args, call) {
@@ -241,10 +274,10 @@ const desktopMouseMove: ToolDefinition<Infer<typeof moveArgs>> = {
       const { source, record } = t.frames.toSource(call.session, to, args.frameId);
       const o = await t.pointer.moveTo({ to: source, purpose: 'user' }, call.signal);
       const pos = imagePos(t, record, o.position);
-      return {
+      return observeAfter(args.observe, t, call, {
         text: `${t.name}: moved the pointer to (${pos?.x ?? to.x}, ${pos?.y ?? to.y}) in frame ${record.id} (${describeOutcome(o)}).`,
         structured: { target: t.name, ...outcomeJson(t, o, record) },
-      };
+      });
     }
     let o: MoveOutcome;
     let record: FrameRecord | null = null;
@@ -261,7 +294,7 @@ const desktopMouseMove: ToolDefinition<Infer<typeof moveArgs>> = {
     const pos = imagePos(t, record, o.position);
     const where = pos && record ? ` to (${pos.x}, ${pos.y}) in frame ${record.id}` : '';
     const notes = o.notes.length ? `\n${o.notes.join('\n')}` : '';
-    return { text: `${t.name}: moved the pointer by (${by!.x}, ${by!.y})${where} (${describeOutcome(o)}).${notes}`, structured: { target: t.name, ...outcomeJson(t, o, record) } };
+    return observeAfter(args.observe, t, call, { text: `${t.name}: moved the pointer by (${by!.x}, ${by!.y})${where} (${describeOutcome(o)}).${notes}`, structured: { target: t.name, ...outcomeJson(t, o, record) } });
   },
 };
 
@@ -274,10 +307,11 @@ const clickArgs = f.object({
   count: f.optional(f.int({ min: 1, max: 3, description: '2 for a double click' })),
   action: f.optional(f.literal('click', 'down', 'up')),
   tolerancePx: f.optional(f.number({ min: 0, max: 200 })),
+  observe,
 });
 const desktopMouseClick: ToolDefinition<Infer<typeof clickArgs>> = {
   name: 'desktop_mouse_click',
-  description: `Click at x, y (or where the pointer is). action down and up hold and release a button. ${COORDS}`,
+  description: `Click at x, y (or where the pointer is). action down and up hold and release a button. ${COORDS} ${OBSERVE_HINT}`,
   input: clickArgs, scope: 'target', needs: ['pointer'], gates: ['input'], stateless: false, readOnly: false,
   sendsInput: () => true,
   async run(args, call) {
@@ -294,17 +328,17 @@ const desktopMouseClick: ToolDefinition<Infer<typeof clickArgs>> = {
       record = m.record;
       o = await t.pointer.moveTo({ to: m.source, purpose: 'user', ...(args.tolerancePx !== undefined ? { tolerancePx: args.tolerancePx } : {}) }, call.signal);
     }
-    await afterMove(o !== null, () => action === 'click'
+    await afterInput(o !== null, () => action === 'click'
       ? t.pointer.click(b, count, call.signal)
       : t.pointer.button(b, action === 'down', call.signal, call.session));
     const pos = o ? imagePos(t, record, o.position) : null;
     const verb = action === 'click' ? (count === 1 ? 'clicked' : count === 2 ? 'double-clicked' : 'triple-clicked') : `sent ${b} ${action}`;
     const where = pos && record ? `at (${pos.x}, ${pos.y}) in frame ${record.id} (${describeOutcome(o!)})` : 'at the current pointer position';
     const held = action === 'down' ? ` The ${b} button is held by this session until action up, desktop_release_all, or the session ends or goes quiet.` : '';
-    return {
+    return observeAfter(args.observe, t, call, {
       text: `${t.name}: ${verb}${action === 'click' ? ` ${b}` : ''} ${where}.${held}`,
       structured: { target: t.name, action, button: b, count, ...(o ? outcomeJson(t, o, record) : { position: null }) },
-    };
+    });
   },
 };
 
@@ -315,10 +349,11 @@ const scrollArgs = f.object({
   dy: f.int({ min: -100, max: 100, description: 'Wheel detents; positive scrolls down' }),
   dx: f.optional(f.int({ min: -100, max: 100, description: 'Detents; positive scrolls right' })),
   x: coord('Move here first (image x)'), y: coord('Image y'), frameId,
+  observe,
 });
 const desktopMouseScroll: ToolDefinition<Infer<typeof scrollArgs>> = {
   name: 'desktop_mouse_scroll',
-  description: `Scroll the wheel by detents, at x, y if given. ${COORDS}`,
+  description: `Scroll the wheel by detents, at x, y if given. ${COORDS} ${OBSERVE_HINT}`,
   input: scrollArgs, scope: 'target', needs: ['pointer'], gates: ['input'], stateless: false, readOnly: false,
   sendsInput: () => true,
   async run(args, call) {
@@ -333,8 +368,8 @@ const desktopMouseScroll: ToolDefinition<Infer<typeof scrollArgs>> = {
       await t.pointer.moveTo({ to: m.source, purpose: 'user' }, call.signal);
       moved = true;
     }
-    await afterMove(moved, () => t.pointer.scroll({ dx, dy: args.dy }, call.signal));
-    return { text: `${t.name}: sent ${Math.abs(args.dy) + Math.abs(dx)} wheel detents (dy ${args.dy}${dx ? `, dx ${dx}` : ''}).`, structured: { target: t.name, dy: args.dy, dx } };
+    await afterInput(moved, () => t.pointer.scroll({ dx, dy: args.dy }, call.signal));
+    return observeAfter(args.observe, t, call, { text: `${t.name}: sent ${Math.abs(args.dy) + Math.abs(dx)} wheel detents (dy ${args.dy}${dx ? `, dx ${dx}` : ''}).`, structured: { target: t.name, dy: args.dy, dx } });
   },
 };
 
@@ -345,10 +380,11 @@ const dragArgs = f.object({
   fromX: f.int({ min: 0, max: 65535 }), fromY: f.int({ min: 0, max: 65535 }),
   toX: f.int({ min: 0, max: 65535 }), toY: f.int({ min: 0, max: 65535 }),
   frameId, button,
+  observe,
 });
 const desktopMouseDrag: ToolDefinition<Infer<typeof dragArgs>> = {
   name: 'desktop_mouse_drag',
-  description: `Press at fromX, fromY, move to toX, toY and release. The button is released whatever happens. ${COORDS}`,
+  description: `Press at fromX, fromY, move to toX, toY and release. The button is released whatever happens. ${COORDS} ${OBSERVE_HINT}`,
   input: dragArgs, scope: 'target', needs: ['pointer'], gates: ['input'], stateless: false, readOnly: false,
   sendsInput: () => true,
   async run(args, call) {
@@ -357,10 +393,10 @@ const desktopMouseDrag: ToolDefinition<Infer<typeof dragArgs>> = {
     const b = t.frames.toSource(call.session, { x: args.toX, y: args.toY }, args.frameId);
     const o = await t.pointer.drag(a.source, b.source, (args.button ?? 'left') as PointerButton, call.signal);
     const end = imagePos(t, a.record, o.position);
-    return {
+    return observeAfter(args.observe, t, call, {
       text: `${t.name}: dragged from (${args.fromX}, ${args.fromY}) to (${end?.x ?? args.toX}, ${end?.y ?? args.toY}) in frame ${a.record.id} (${describeOutcome(o)}).`,
       structured: { target: t.name, from: { x: args.fromX, y: args.fromY }, ...outcomeJson(t, o, a.record) },
-    };
+    });
   },
 };
 

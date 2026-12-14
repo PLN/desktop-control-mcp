@@ -3,7 +3,7 @@ import type { Capability, SecretSpec } from './backend.js';
 import type { Gate, JsonSchema, Logger, Redactor, Secret } from './common.js';
 import type { PointerMode, PointerModeState } from './facets.js';
 import type {
-  ClipboardService, FramePipeline, KeepAwake, KeyboardService, MediaService, PointerAdapter,
+  ClipboardService, FramePipeline, KeepAwake, KeyboardService, MediaService, OcrService, PointerAdapter,
   PowerService, TargetLock, TargetStatus,
 } from './services.js';
 
@@ -177,12 +177,34 @@ export interface TargetHandle {
   readonly media: MediaService;                // §4.5
   readonly keepAwake: KeepAwake;               // §6.6
   readonly lock: TargetLock;                   // §4.3
+  /** Settings of this target that tools need to choose their own behaviour. */
+  readonly options: TargetOptions;
   /** A session transition (§4.2), never a side effect of a move. */
   setPointerMode(mode: PointerMode, signal: AbortSignal): Promise<PointerModeState>;
+  /**
+   * One harmless key press that wakes a sleeping display (SignalFacet.wake, §6.5). The caller holds
+   * the InputGate slot. CAPABILITY_UNAVAILABLE when the target has no wake.
+   */
+  wake(signal: AbortSignal): Promise<{ sent: string }>;
   status(session: Session, signal: AbortSignal): Promise<TargetStatus>;
+}
+export interface TargetOptions {
+  /** pointer.tolerancePx: the position uncertainty a click accepts. */
+  readonly tolerancePx: number;
+  /** How long a change takes to show: pointer.settleMs, else the screen's latencyHintMs. */
+  settleMs(): number;
+  /** The screen's fidelity, which decides how a change is judged (§6.4). */
+  fidelity(): 'lossless' | 'lossy';
+  readonly ocr: { readonly langs?: readonly string[]; readonly minConf?: number };
+  /** Whether the target has a wake input (SignalFacet.wake). */
+  readonly canWake: boolean;
+  /** Whether the target has a power facet: a host that is off is turned on with desktop_power. */
+  readonly hasPower: boolean;
 }
 export interface FleetHandle {
   readonly view: FleetView;
+  /** The process OCR engine (§6.4); available is false without one. */
+  readonly ocr: OcrService;
   /** Throws TARGET_UNKNOWN for a name that is not in the registry. */
   status(session: Session, names: readonly string[] | 'all', signal: AbortSignal): Promise<readonly TargetStatus[]>;
 }

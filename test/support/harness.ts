@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Session, ToolResult } from '../../src/api/frontend.js';
 import type { Gate } from '../../src/api/common.js';
+import type { OcrService } from '../../src/api/services.js';
 import { buildCore, type Core } from '../../src/compose.js';
 import { MockRfbServer, type MockRfbOptions } from './mock-rfb-server.js';
 
@@ -27,6 +28,8 @@ export interface HarnessOptions {
   ceiling?: readonly Gate[];
   /** More registry targets (they need not be reachable). */
   extraTargets?: Record<string, Record<string, unknown>>;
+  /** The OCR engine (default: none). */
+  ocr?: OcrService;
 }
 
 let fileSeq = 0;
@@ -48,7 +51,7 @@ export async function startHarness(o: HarnessOptions = {}): Promise<Harness> {
   if (o.mock?.security === 'vnc' || o.mock?.security === 'too-many') vnc.passwordFile ??= tempFile(o.mock.password ?? 'wrong_pw');
   const registry = { default: 'lab', targets: { lab: { backend: 'vnc', armInput: true, idleLingerMs: 60_000, ...o.target, vnc }, ...o.extraTargets } };
   const logs: string[] = [];
-  const core = buildCore({ env: { DCM_TARGETS: JSON.stringify(registry), DCM_LOG_LEVEL: 'debug', ...o.env }, write: (l) => logs.push(l) });
+  const core = buildCore({ env: { DCM_TARGETS: JSON.stringify(registry), DCM_LOG_LEVEL: 'debug', ...o.env }, write: (l) => logs.push(l), ...(o.ocr ? { ocr: o.ocr } : {}) });
   const openSession = (ceiling: readonly Gate[] = o.ceiling ?? ['input', 'clipboard', 'media', 'power']) =>
     core.router.openSession({ transport: 'test', ceiling: new Set(ceiling) });
   const session = openSession();

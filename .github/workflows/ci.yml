@@ -27,12 +27,31 @@ jobs:
       - run: npm run build
       - run: npm test
 
-  # Phase 1b (§14): the Linux container image, built from the digest-pinned node:24 slim base,
-  # with third-party notices generated from the installed packages and a smoke test of `check`.
+  # §14: the Linux container image from docker/Dockerfile (digest-pinned node:24 slim base), with
+  # third-party notices generated from the installed packages, and a smoke test of the result.
   image:
-    if: false
     needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: echo "Dockerfile arrives in Phase 1b" && exit 1
+      - run: docker build -f docker/Dockerfile -t desktop-control-mcp:ci .
+      - name: Smoke test
+        run: |
+          set -eu
+          img=desktop-control-mcp:ci
+          targets='{"targets":{"lab":{"backend":"vnc","vnc":{"host":"127.0.0.1","port":5900,"tls":{"mode":"plain"}}}}}'
+          docker run --rm -e DCM_TARGETS="$targets" "$img" check
+          docker run --rm -e DCM_TARGETS="$targets" "$img" tools | tee tools.txt
+          grep -q desktop_read_text tools.txt   # tesseract was found: the OCR tools are listed
+          docker run --rm --entrypoint tesseract "$img" --version
+          docker run --rm --entrypoint node "$img" -e "require('sharp')({ create: { width: 8, height: 8, channels: 3, background: '#336699' } }).png().toBuffer().then((b) => { if (b.length < 50) process.exit(1); console.log('sharp encode ok', b.length); })"
+          docker run --rm --entrypoint sh "$img" -c 'test -s /app/THIRD-PARTY-NOTICES.txt && ! command -v npm'
+          bearer=$(head -c 30 /dev/urandom | base64 | tr '/+=' '___')
+          docker run -d --name dcm --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -e DCM_TARGETS="$targets" -e DCM_HTTP_PORT=8770 -e DCM_HTTP_BEARER="$bearer" -p 127.0.0.1:8770:8770 "$img"
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8770/healthz && break; sleep 1; done
+          test "$(curl -fsS http://127.0.0.1:8770/healthz)" = ok
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8770/mcp)" = 401
+          docker exec dcm node /app/docker/healthcheck.mjs
+          docker logs dcm
+          docker rm -f dcm

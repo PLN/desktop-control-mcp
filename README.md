@@ -4,14 +4,16 @@ An MCP server that lets an agent see and operate remote desktops: screenshots wh
 coordinate space, keyboard and pointer input with ordering and release guarantees, and a passive
 status that never logs in. Licensed under Apache-2.0.
 
-**Status: Phase 1a.** One backend (`vnc`, RFB 3.8 with `None` and `VncAuth`; Raw, CopyRect and ZRLE),
-one transport (MCP on stdio) and the `core` tool pack. HTTP, OCR, displays by name, keep-awake,
-clipboard tools, Proxmox, PiKVM, RDP and Moonlight are later phases of the design.
+**Status: Phase 1b.** One backend (`vnc`, RFB 3.8 with `None` and `VncAuth`; Raw, CopyRect and ZRLE),
+MCP on stdio or Streamable HTTP, named displays, host OCR through `tesseract`, and the `core`,
+`vision`, `keep-awake`, `clipboard` and `guides` tool packs. Proxmox, PiKVM, RDP and Moonlight are
+later phases of the design.
 
 ## Requirements
 
 Node.js 22.9 or later. `npm ci --ignore-scripts` installs everything; no dependency needs an install
-script.
+script. Text recognition needs the `tesseract` binary with its language data (for example the
+`tesseract-ocr` and `tesseract-ocr-eng` packages); without it the OCR tools are simply not listed.
 
 ```sh
 npm ci --ignore-scripts
@@ -45,36 +47,72 @@ chosen explicitly and is logged as unencrypted at startup.
 ```
 
 Input is off unless armed twice: the target's `armInput` and the session ceiling
-(`DCM_STDIO_ARM`, `DCM_CLI_ARM`; default all gates). A target that is not armed is look-only.
+(`DCM_STDIO_ARM`, `DCM_CLI_ARM`: default all gates; `DCM_HTTP_ARM`: default none). A target that is
+not armed is look-only.
+
+A target with several monitors can name them, so that a screenshot and its clicks address one
+monitor: `"displays": [{ "name": "left", "x": 0, "y": 0, "width": 1920, "height": 1080 }, ...]` and
+`"defaultDisplay": "left"`. Without that, displays the VNC server reports are named `d1`, `d2`, … in
+reading order, and otherwise the whole framebuffer is `all`.
 
 | Variable | Meaning |
 |---|---|
 | `DCM_TARGETS_FILE` / `DCM_TARGETS` | The registry, as a file or as inline JSON |
 | `DCM_STDIO_ARM`, `DCM_CLI_ARM` | Gate ceilings (`input,clipboard,media,power`) of stdio sessions and of `call --local` |
+| `DCM_HTTP_PORT` | Serve MCP Streamable HTTP on this port instead of stdio |
+| `DCM_HTTP_HOST` | Bind address (`127.0.0.1`) |
+| `DCM_HTTP_BEARER_FILE` / `DCM_HTTP_BEARER` | Bearer token of at least 32 characters (or the systemd credential `dcm-http-bearer`); HTTP never runs without one. Also read by `call` |
+| `DCM_HTTP_ARM` | Gate ceiling of HTTP sessions (empty: look only) |
+| `DCM_HTTP_ALLOWED_ORIGINS` | Origins accepted in an `Origin` header (none) |
+| `DCM_HTTP_MAX_SESSIONS` | Concurrent HTTP sessions (64) |
+| `DCM_HTTP_TLS_CERT_FILE`, `DCM_HTTP_TLS_KEY_FILE` | Serve HTTPS directly |
+| `DCM_URL` | The server `call` talks to, e.g. `http://127.0.0.1:8770/mcp` |
+| `DCM_OCR_ENGINE` | `auto` (default: use `tesseract` when found), `host` (required), `off` |
+| `DCM_OCR_TESSERACT_BIN`, `DCM_OCR_LANGS` | The binary (`tesseract`) and default languages (`eng`, e.g. `eng+deu`) |
+| `DCM_OCR_TIMEOUT_MS`, `DCM_OCR_MAX_PIXELS` | Per recognition: 30 000 ms, 2 500 000 pixels |
 | `DCM_LOG_LEVEL`, `DCM_LOG_FORMAT` | `debug`/`info`/`warn`/`error`; `json` (default) or `text`. Logs go to stderr |
 | `DCM_TOOL_TIMEOUT_MS` | Default deadline of one tool call (60 000) |
 | `DCM_MAX_FRAMEBUFFER_PIXELS` | Largest framebuffer accepted (33 177 600, i.e. 7680 x 4320) |
-| `DCM_PACKS` | Tool packs to load (`core`) |
+| `DCM_PACKS` | Tool packs to load (`core,vision,keep-awake,clipboard,guides`; `core` is required) |
 
 There is no `.env` loader; use `node --env-file`, the service manager or the container environment.
 
 ## Commands
 
 ```sh
-desktop-control-mcp                       # serve MCP on stdio
+desktop-control-mcp                       # serve MCP on stdio, or on HTTP with DCM_HTTP_PORT
 desktop-control-mcp tools [--json]        # the tools this configuration exposes, per ceiling
 desktop-control-mcp check [--probe]       # validate the registry; --probe: passive reachability
 desktop-control-mcp call --local desktop_screenshot '{"maxWidth":1280}' --out shot.jpg
+
+# against a running HTTP server: one session across invocations
+desktop-control-mcp call desktop_screenshot '{}' --session s.json --out shot.jpg
+desktop-control-mcp call desktop_mouse_click '{"x":640,"y":360}' --session s.json
 ```
 
 `check --probe` and `desktop_status` never authenticate to a desktop, never start a stream and never
-send input. `call --local` runs only tools that keep no state between calls.
+send input. `call --local` runs only tools that keep no state between calls; `call` without
+`--local` is a client of a running HTTP server and, with `--session <file>`, keeps one MCP session
+(and so the `frameId` of a screenshot) across invocations.
 
-## Tools (core pack)
+## Deployment
 
-`desktop_targets`, `desktop_status`, `desktop_screenshot`, `desktop_key`, `desktop_type`,
-`desktop_mouse_move`, `desktop_mouse_click`, `desktop_mouse_scroll`, `desktop_mouse_drag`,
-`desktop_release_all`.
+`docker/Dockerfile` builds a non-root image on a digest-pinned Node 24 slim base with `tesseract`
+(`docker build -f docker/Dockerfile -t desktop-control-mcp .`); `docker/compose.yaml` runs it
+read-only with every capability dropped. `deploy/systemd/desktop-control-mcp.service` is a hardened
+unit with `DynamicUser=` and `LoadCredential=`. `node scripts/gen-notices.mjs` writes
+`THIRD-PARTY-NOTICES.txt` for the installed packages.
+
+## Tools
+
+- **core:** `desktop_targets`, `desktop_status`, `desktop_screenshot` (`display`, `region` zoom,
+  `wake`), `desktop_key`, `desktop_type`, `desktop_mouse_move`, `desktop_mouse_click`,
+  `desktop_mouse_scroll`, `desktop_mouse_drag`, `desktop_release_all`. Every input tool takes
+  `observe: true` for a screenshot after the action has settled.
+- **vision:** `desktop_read_text`, `desktop_click_text` (with OCR), `desktop_wait_for` (`text`,
+  `gone`, `changed`, `picture`).
+- **keep-awake:** `desktop_keep_awake`. **clipboard:** `desktop_clipboard_get`,
+  `desktop_clipboard_set`, `desktop_paste`. **guides:** MCP prompts and `desktop_guide`.
 
 Mouse coordinates are always pixels of an image this server returned, named by its `frameId`; the
 server maps them to the screen. Held keys and buttons belong to the session that pressed them and are

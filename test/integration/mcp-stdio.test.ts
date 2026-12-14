@@ -17,7 +17,7 @@ test('MCP stdio: list tools, screenshot, type, and a held key released when the 
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [MAIN],
-    env: { ...process.env as Record<string, string>, DCM_TARGETS: JSON.stringify(registry), DCM_LOG_LEVEL: 'info' },
+    env: { ...process.env as Record<string, string>, DCM_TARGETS: JSON.stringify(registry), DCM_LOG_LEVEL: 'info', DCM_OCR_ENGINE: 'off' },
     stderr: 'pipe',
   });
   transport.stderr?.on('data', (d: Buffer) => stderr.push(d.toString()));
@@ -26,10 +26,18 @@ test('MCP stdio: list tools, screenshot, type, and a held key released when the 
     await client.connect(transport);
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
+    // Without OCR, read_text and click_text are not listed; without armClipboard, neither is the clipboard.
     assert.deepEqual(names, [
-      'desktop_key', 'desktop_mouse_click', 'desktop_mouse_drag', 'desktop_mouse_move', 'desktop_mouse_scroll',
-      'desktop_release_all', 'desktop_screenshot', 'desktop_status', 'desktop_targets', 'desktop_type',
+      'desktop_guide', 'desktop_keep_awake', 'desktop_key', 'desktop_mouse_click', 'desktop_mouse_drag', 'desktop_mouse_move',
+      'desktop_mouse_scroll', 'desktop_release_all', 'desktop_screenshot', 'desktop_status', 'desktop_targets', 'desktop_type',
+      'desktop_wait_for',
     ]);
+    const { prompts } = await client.listPrompts();
+    assert.deepEqual(prompts.map((p) => p.name), ['getting-started', 'coordinates-and-displays', 'find-and-click', 'fill-a-form', 'wait-instead-of-sleeping']);
+    const guide = await client.getPrompt({ name: 'wait-instead-of-sleeping' });
+    const guideText = (guide.messages[0]!.content as { text: string }).text;
+    assert.match(guideText, /desktop_wait_for/);
+    assert.match(guideText, /text and gone need text recognition/);
     const shotTool = tools.find((t) => t.name === 'desktop_screenshot')!;
     assert.equal(shotTool.annotations?.readOnlyHint, true);
     assert.equal(tools.find((t) => t.name === 'desktop_key')!.annotations?.readOnlyHint, false);
