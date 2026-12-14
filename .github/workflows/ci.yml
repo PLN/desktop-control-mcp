@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ['22', '24']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run lint:scripts
+      - run: npm run typecheck
+      - run: npm run lint:deps
+      - run: npm run build
+      - run: npm test
+
+  # Phase 1b (§14): the Linux container image, built from the digest-pinned node:24 slim base,
+  # with third-party notices generated from the installed packages and a smoke test of `check`.
+  image:
+    if: false
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "Dockerfile arrives in Phase 1b" && exit 1

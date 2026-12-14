@@ -1,0 +1,38 @@
+{
+  "name": "desktop-control-mcp",
+  "version": "0.1.0",
+  "description": "One MCP server to see and operate remote desktops through VNC, Proxmox consoles, PiKVM and more.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.9.0"
+  },
+  "bin": {
+    "desktop-control-mcp": "dist/main.js"
+  },
+  "main": "dist/main.js",
+  "files": [
+    "dist",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "lint:deps": "node scripts/check-deps.mjs",
+    "lint:scripts": "node scripts/check-allow-scripts.mjs",
+    "build:test": "tsc -p tsconfig.test.json",
+    "test": "npm run build && npm run build:test && node --test --test-concurrency=4 \".test-dist/test/unit/**/*.test.js\" \".test-dist/test/integration/**/*.test.js\""
+  },
+  "allowScripts": {},
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "sharp": "0.35.6"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,30 @@
+Desktop Control MCP
+Copyright 2026 The Desktop Control MCP authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It was written from its design document and from primary protocol specifications:
+RFC 6143 (The Remote Framebuffer Protocol), the community RFB protocol specification
+(rfbproto), and the Model Context Protocol specification and SDK documentation. It contains
+no code from other remote-desktop or MCP server implementations.
+
+Reference data
+--------------
+
+Keysym values in src/core/keys/tables.ts are numeric constants of the X Window System keysym
+encoding, as listed in X.Org's keysymdef.h:
+
+  keysymdef.h, X.Org Foundation, distributed under the MIT/X11 licence:
+  Copyright 1987, 1994, 1998 The Open Group. Permission to use, copy, modify, distribute, and
+  sell this software and its documentation for any purpose is hereby granted without fee,
+  provided that the above copyright notice appear in all copies and that both that copyright
+  notice and this permission notice appear in supporting documentation.
+
+Later phases add QEMU key numbers and Windows virtual-key codes from keycodemapdb
+(https://gitlab.com/keycodemap/keycodemapdb), used under its BSD-3-Clause licence option;
+its notice will be reproduced here when that data is added.
+
+Third-party runtime dependencies (installed by npm, not vendored) carry their own licences:
+@modelcontextprotocol/sdk (MIT) and sharp (Apache-2.0) with its platform packages, which
+include libvips (LGPL) and the libraries it is built with. Container images
+ship the notices of every installed package.

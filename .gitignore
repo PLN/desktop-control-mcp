@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.test-dist/
+*.log
+.env
+.env.*
+/build/
+/coverage/

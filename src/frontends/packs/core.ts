@@ -1,0 +1,391 @@
+// The `core` tool pack (§9.2): screen and input. Every result leads with the target it acted on.
+import type { Session, TargetHandle, ToolCall, ToolDefinition, ToolPack, ToolResult } from '../../api/frontend.js';
+import type { PointerButton } from '../../api/facets.js';
+import type { Point } from '../../api/geometry.js';
+import type { FrameRecord, MoveOutcome, TargetStatus } from '../../api/services.js';
+import { sleep } from '../../core/clock.js';
+import { err } from '../../core/errors.js';
+import { FRAME_ID_PATTERN } from '../../core/frames/frame-store.js';
+import { CLICK_HOLD_MS, DOUBLE_CLICK_GAP_MS } from '../../core/pointer/adapter.js';
+import { TARGET_NAME } from '../../core/registry.js';
+import { f, type Infer } from '../../core/schema.js';
+
+const target = f.optional(f.string({ pattern: TARGET_NAME, description: 'Target name; omit for the default target' }));
+const frameId = f.optional(f.string({ pattern: FRAME_ID_PATTERN, description: 'The frame the coordinates refer to; default: your latest screenshot of this target' }));
+const coord = (d: string) => f.optional(f.int({ min: 0, max: 65535, description: d }));
+const button = f.optional(f.literal('left', 'middle', 'right'));
+const COORDS = 'Coordinates are pixels of an image this server returned (its frameId), never screen pixels.';
+
+function need<T>(t: T | null): T {
+  if (t === null) throw new Error('target tool called without a target');
+  return t;
+}
+
+function shotLine(name: string, rec: FrameRecord): string {
+  const what = rec.kind === 'region'
+    ? `region ${rec.source.width}x${rec.source.height} at (${rec.source.x}, ${rec.source.y}) of display "${rec.display}"`
+    : `display "${rec.display}" (${rec.source.width}x${rec.source.height})`;
+  return `${name}: screenshot of ${what}, shown at ${rec.image.width}x${rec.image.height}.\nMouse x and y are pixels of this image. frameId ${rec.id}`;
+}
+
+/** Image pixels of the given frame for a source position, or null when it is outside that frame. */
+function imagePos(t: TargetHandle, rec: FrameRecord | null, p: Point | null): Point | null {
+  return rec && p ? t.frames.toImage(p, rec) : null;
+}
+
+function describeOutcome(o: MoveOutcome): string {
+  const conf = o.uncertaintyPx ? `${o.confidence}, ±${o.uncertaintyPx} px` : o.confidence;
+  return `${o.path}, ${conf}`;
+}
+
+function outcomeJson(t: TargetHandle, o: MoveOutcome, rec: FrameRecord | null): Record<string, unknown> {
+  const pos = imagePos(t, rec, o.position);
+  return {
+    path: o.path, confidence: o.confidence,
+    position: pos, frameId: pos && rec ? rec.id : null,
+    ...(o.uncertaintyPx !== undefined ? { uncertaintyPx: o.uncertaintyPx } : {}),
+    notes: o.notes,
+  };
+}
+
+function pair(args: { x?: number; y?: number }, xs: string, ys: string): Point | null {
+  if ((args.x === undefined) !== (args.y === undefined)) {
+    throw err('INVALID_ARGUMENT', `${xs} and ${ys} go together: give both or neither`, { cause: 'missing_field', input: 'not_sent' });
+  }
+  return args.x === undefined ? null : { x: args.x, y: args.y! };
+}
+
+/* ---- desktop_targets -------------------------------------------------------------------------- */
+
+const targetsArgs = f.object({});
+const desktopTargets: ToolDefinition<Infer<typeof targetsArgs>> = {
+  name: 'desktop_targets',
+  description: 'List the configured targets: backend, description, capabilities, transport security and the gates armed for this session. Opens no connection.',
+  input: targetsArgs, scope: 'fleet', needs: [], gates: [], stateless: true, readOnly: true,
+  sendsInput: () => false,
+  async run(_args, call) {
+    const { view } = call.fleet;
+    const rows = view.targets.map((t) => {
+      const armed = [...t.arm].filter((g) => call.session.ceiling.has(g));
+      return {
+        name: t.name, backend: t.backend, default: t.name === view.defaultTarget,
+        ...(t.description ? { description: t.description } : {}),
+        capabilities: [...t.capabilities], transport: t.transport, armed,
+      };
+    });
+    const text = rows.map((r) =>
+      `${r.name}${r.default ? ' (default)' : ''}: ${r.backend}, transport ${r.transport}, armed: ${r.armed.length ? r.armed.join(', ') : 'nothing (look only)'}${r.description ? ` — ${r.description}` : ''}`).join('\n');
+    return { text, structured: { targets: rows } };
+  },
+};
+
+/* ---- desktop_status --------------------------------------------------------------------------- */
+
+const statusArgs = f.object({ target, all: f.optional(f.boolean({ description: 'Report every target' })) });
+function statusText(s: TargetStatus): string {
+  const lines = [`${s.target}: ${s.verdict}`];
+  const size = s.picture.size;
+  if (size) lines.push(`The screen is ${size.width}x${size.height}. That is a fact about the screen, not a coordinate space: click with pixels of a screenshot.`);
+  if (s.input.held.length) lines.push(`Held: ${s.input.held.map((h) => `${h.id} by session ${h.session}, released in ${Math.round(h.releasesInMs / 1000)} s`).join('; ')}`);
+  if (s.displays.hint) lines.push(`Hint: ${s.displays.hint}`);
+  return lines.join('\n');
+}
+const desktopStatus: ToolDefinition<Infer<typeof statusArgs>> = {
+  name: 'desktop_status',
+  description: 'Is a target usable right now, and if not, why. Passive: it sends no input, logs in nowhere and starts no capture.',
+  input: statusArgs, scope: 'fleet', needs: [], gates: [], stateless: true, readOnly: true,
+  sendsInput: () => false,
+  async run(args, call) {
+    const names = args.all ? 'all' : [args.target ?? call.fleet.view.defaultTarget];
+    const list = await call.fleet.status(call.session, names, call.signal);
+    const text = list.map(statusText).join('\n\n');
+    return { text, structured: args.all ? { targets: list as unknown as Record<string, unknown>[] } : { status: list[0] as unknown as Record<string, unknown> } };
+  },
+};
+
+/* ---- desktop_screenshot ----------------------------------------------------------------------- */
+
+const screenshotArgs = f.object({
+  target,
+  display: f.optional(f.string({ description: 'A display name, or "all" for the whole framebuffer' })),
+  region: f.optional(f.object({
+    x: f.int({ min: 0 }), y: f.int({ min: 0 }), width: f.int({ min: 1 }), height: f.int({ min: 1 }),
+  }, { description: 'A rectangle in pixels of frameId (or your latest screenshot) to show enlarged' })),
+  frameId,
+  maxWidth: f.optional(f.int({ min: 16, max: 4096 })),
+  maxHeight: f.optional(f.int({ min: 16, max: 4096 })),
+  format: f.optional(f.literal('jpeg', 'png', 'webp')),
+  quality: f.optional(f.int({ min: 1, max: 100 })),
+});
+const desktopScreenshot: ToolDefinition<Infer<typeof screenshotArgs>> = {
+  name: 'desktop_screenshot',
+  description: `Take a screenshot. Returns the image and its frameId. ${COORDS} Use region to zoom into part of an earlier screenshot.`,
+  input: screenshotArgs, scope: 'target', needs: ['screen'], gates: [], stateless: true, readOnly: true,
+  sendsInput: () => false,
+  async run(args, call) {
+    const t = need(call.target);
+    const req = {
+      ...(args.display !== undefined ? { display: args.display } : {}),
+      ...(args.region !== undefined ? { region: args.region } : {}),
+      ...(args.frameId !== undefined ? { frameId: args.frameId } : {}),
+      ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
+      ...(args.maxHeight !== undefined ? { maxHeight: args.maxHeight } : {}),
+      ...(args.format !== undefined ? { format: args.format } : {}),
+      ...(args.quality !== undefined ? { quality: args.quality } : {}),
+    };
+    const shot = await t.frames.shot(call.session, req, call.signal);
+    const rec = shot.record;
+    let text = shotLine(t.name, rec);
+    if (shot.picture.state === 'blank') text += '\nThe picture is black: the display may be off, asleep, locked out or blanked.';
+    return {
+      text,
+      structured: {
+        target: t.name, frameId: rec.id, display: rec.display, kind: rec.kind,
+        image: rec.image, source: rec.source, screen: shot.picture.size ?? null,
+        scale: Math.round((rec.source.width / rec.image.width) * 1000) / 1000,
+        freshness: shot.freshness, picture: shot.picture.state,
+      },
+      images: [shot.image],
+    };
+  },
+};
+
+/* ---- desktop_key ------------------------------------------------------------------------------ */
+
+const keyArgs = f.object({
+  target,
+  key: f.string({ minLength: 1, maxLength: 64, description: 'A key ("Enter", "F5", "a") or, with action press, a combination ("Ctrl+Alt+Delete")' }),
+  action: f.optional(f.literal('press', 'down', 'up')),
+  holdMs: f.optional(f.int({ min: 0, max: 5000, description: 'How long a press holds the keys, at most 5000' })),
+});
+const desktopKey: ToolDefinition<Infer<typeof keyArgs>> = {
+  name: 'desktop_key',
+  description: 'Press a key or a combination of keys (press, the default), or hold and release one key (down, up). A held key belongs to this session and is released when it ends or goes quiet.',
+  input: keyArgs, scope: 'target', needs: ['keyboard'], gates: ['input'], stateless: false, readOnly: false,
+  sendsInput: () => true,
+  async run(args, call) {
+    const t = need(call.target);
+    const action = args.action ?? 'press';
+    if (action === 'press') {
+      const r = await t.keyboard.press(args.key, args.holdMs !== undefined ? { holdMs: args.holdMs } : {}, call.signal);
+      return { text: `${t.name}: sent ${r.keys.join('+')} (press and release).`, structured: { target: t.name, action, keys: r.keys } };
+    }
+    if (args.holdMs !== undefined) throw err('INVALID_ARGUMENT', 'holdMs applies to action press only', { cause: 'out_of_range', input: 'not_sent' });
+    if (action === 'down') {
+      const r = await t.keyboard.down(args.key, call.session, call.signal);
+      return { text: `${t.name}: sent ${r.key} down. It is held by this session until action up, desktop_release_all, or the session ends or goes quiet.`, structured: { target: t.name, action, key: r.key, held: true } };
+    }
+    const r = await t.keyboard.up(args.key, call.session, call.signal);
+    return { text: `${t.name}: sent ${r.key} up.`, structured: { target: t.name, action, key: r.key, held: false } };
+  },
+};
+
+/* ---- desktop_type ----------------------------------------------------------------------------- */
+
+const typeArgs = f.object({
+  target,
+  text: f.string({ maxLength: 100_000 }),
+  delayMs: f.optional(f.int({ min: 0, max: 1000, description: 'Delay between characters, default 8' })),
+  wait: f.optional(f.boolean({ description: 'Wait for queued input to replay (default true)' })),
+});
+const desktopType: ToolDefinition<Infer<typeof typeArgs>> = {
+  name: 'desktop_type',
+  description: 'Type text. The whole text is checked first; nothing is sent when any character cannot be typed. The result says "sent": whether it arrived is what a screenshot shows.',
+  input: typeArgs, scope: 'target', needs: ['keyboard'], gates: ['input'], stateless: true, readOnly: false,
+  sendsInput: () => true,
+  async run(args, call) {
+    const t = need(call.target);
+    const r = await t.keyboard.type(args.text, { ...(args.delayMs !== undefined ? { delayMs: args.delayMs } : {}), wait: args.wait ?? true }, call.signal);
+    let text = r.delivery === 'sent'
+      ? `${t.name}: sent ${r.chars} characters.`
+      : `${t.name}: queued ${r.chars} characters; done in about ${Math.ceil(r.drainMs / 1000)} s.`;
+    for (const w of r.warnings) text += `\nWarning: ${w}`;
+    return { text, structured: { target: t.name, chars: r.chars, delivery: r.delivery, drainMs: r.drainMs, warnings: r.warnings } };
+  },
+};
+
+/* ---- desktop_mouse_move ----------------------------------------------------------------------- */
+
+const moveArgs = f.object({
+  target,
+  x: coord('Image x'), y: coord('Image y'), frameId,
+  dx: f.optional(f.int({ min: -65535, max: 65535, description: 'Relative move in image pixels of your latest screenshot (or raw counts with strictRelative)' })),
+  dy: f.optional(f.int({ min: -65535, max: 65535 })),
+  strictRelative: f.optional(f.boolean({ description: 'Only genuine relative device reports; dx and dy are raw counts' })),
+});
+const desktopMouseMove: ToolDefinition<Infer<typeof moveArgs>> = {
+  name: 'desktop_mouse_move',
+  description: `Move the pointer to x, y, or by dx, dy. ${COORDS}`,
+  input: moveArgs, scope: 'target', needs: ['pointer'], gates: ['input'], stateless: false, readOnly: false,
+  sendsInput: () => true,
+  async run(args, call) {
+    const t = need(call.target);
+    const to = pair(args, 'x', 'y');
+    const by = pair({ x: args.dx, y: args.dy } as { x?: number; y?: number }, 'dx', 'dy');
+    if ((to === null) === (by === null)) {
+      throw err('INVALID_ARGUMENT', 'give either x and y, or dx and dy', { cause: 'missing_field', input: 'not_sent' });
+    }
+    if (to) {
+      const { source, record } = t.frames.toSource(call.session, to, args.frameId);
+      const o = await t.pointer.moveTo({ to: source, purpose: 'user' }, call.signal);
+      const pos = imagePos(t, record, o.position);
+      return {
+        text: `${t.name}: moved the pointer to (${pos?.x ?? to.x}, ${pos?.y ?? to.y}) in frame ${record.id} (${describeOutcome(o)}).`,
+        structured: { target: t.name, ...outcomeJson(t, o, record) },
+      };
+    }
+    let o: MoveOutcome;
+    let record: FrameRecord | null = null;
+    if (args.strictRelative) {
+      o = await t.pointer.nudge({ by: { dx: by!.x, dy: by!.y }, unit: 'counts', strictRelative: true, purpose: 'user' }, call.signal);
+    } else {
+      // dx and dy are pixels of the default frame's image: "move 50 right" means the same everywhere.
+      const origin = t.frames.toSource(call.session, { x: 0, y: 0 }, args.frameId).record;
+      record = origin;
+      const sx = origin.source.width / origin.image.width;
+      const sy = origin.source.height / origin.image.height;
+      o = await t.pointer.nudge({ by: { dx: Math.round(by!.x * sx), dy: Math.round(by!.y * sy) }, unit: 'px', strictRelative: false, purpose: 'user' }, call.signal);
+    }
+    const pos = imagePos(t, record, o.position);
+    const where = pos && record ? ` to (${pos.x}, ${pos.y}) in frame ${record.id}` : '';
+    const notes = o.notes.length ? `\n${o.notes.join('\n')}` : '';
+    return { text: `${t.name}: moved the pointer by (${by!.x}, ${by!.y})${where} (${describeOutcome(o)}).${notes}`, structured: { target: t.name, ...outcomeJson(t, o, record) } };
+  },
+};
+
+/* ---- desktop_mouse_click ---------------------------------------------------------------------- */
+
+const clickArgs = f.object({
+  target,
+  x: coord('Image x; omit x and y to click where the pointer is'), y: coord('Image y'), frameId,
+  button,
+  count: f.optional(f.int({ min: 1, max: 3, description: '2 for a double click' })),
+  action: f.optional(f.literal('click', 'down', 'up')),
+  tolerancePx: f.optional(f.number({ min: 0, max: 200 })),
+});
+const desktopMouseClick: ToolDefinition<Infer<typeof clickArgs>> = {
+  name: 'desktop_mouse_click',
+  description: `Click at x, y (or where the pointer is). action down and up hold and release a button. ${COORDS}`,
+  input: clickArgs, scope: 'target', needs: ['pointer'], gates: ['input'], stateless: false, readOnly: false,
+  sendsInput: () => true,
+  async run(args, call) {
+    const t = need(call.target);
+    const at = pair(args, 'x', 'y');
+    const b = (args.button ?? 'left') as PointerButton;
+    const action = args.action ?? 'click';
+    const count = args.count ?? 1;
+    if (action !== 'click' && count !== 1) throw err('INVALID_ARGUMENT', 'count applies to action click only', { cause: 'out_of_range', input: 'not_sent' });
+    let o: MoveOutcome | null = null;
+    let record: FrameRecord | null = null;
+    if (at) {
+      const m = t.frames.toSource(call.session, at, args.frameId);
+      record = m.record;
+      o = await t.pointer.moveTo({ to: m.source, purpose: 'user', ...(args.tolerancePx !== undefined ? { tolerancePx: args.tolerancePx } : {}) }, call.signal);
+    }
+    if (action === 'click') {
+      for (let i = 0; i < count; i++) {
+        if (i > 0) await sleep(DOUBLE_CLICK_GAP_MS, call.signal);
+        await t.pointer.button(b, true, call.signal);
+        try {
+          await sleep(CLICK_HOLD_MS, call.signal).catch(() => {});
+        } finally {
+          await t.pointer.button(b, false, AbortSignal.timeout(2000));
+        }
+      }
+    } else {
+      await t.pointer.button(b, action === 'down', call.signal, call.session);
+    }
+    const pos = o ? imagePos(t, record, o.position) : null;
+    const verb = action === 'click' ? (count === 1 ? 'clicked' : count === 2 ? 'double-clicked' : 'triple-clicked') : `sent ${b} ${action}`;
+    const where = pos && record ? `at (${pos.x}, ${pos.y}) in frame ${record.id} (${describeOutcome(o!)})` : 'at the current pointer position';
+    const held = action === 'down' ? ` The ${b} button is held by this session until action up, desktop_release_all, or the session ends or goes quiet.` : '';
+    return {
+      text: `${t.name}: ${verb}${action === 'click' ? ` ${b}` : ''} ${where}.${held}`,
+      structured: { target: t.name, action, button: b, count, ...(o ? outcomeJson(t, o, record) : { position: null }) },
+    };
+  },
+};
+
+/* ---- desktop_mouse_scroll --------------------------------------------------------------------- */
+
+const scrollArgs = f.object({
+  target,
+  dy: f.int({ min: -100, max: 100, description: 'Wheel detents; positive scrolls down' }),
+  dx: f.optional(f.int({ min: -100, max: 100, description: 'Detents; positive scrolls right' })),
+  x: coord('Move here first (image x)'), y: coord('Image y'), frameId,
+});
+const desktopMouseScroll: ToolDefinition<Infer<typeof scrollArgs>> = {
+  name: 'desktop_mouse_scroll',
+  description: `Scroll the wheel by detents, at x, y if given. ${COORDS}`,
+  input: scrollArgs, scope: 'target', needs: ['pointer'], gates: ['input'], stateless: false, readOnly: false,
+  sendsInput: () => true,
+  async run(args, call) {
+    const t = need(call.target);
+    const at = pair(args, 'x', 'y');
+    if (at) {
+      const m = t.frames.toSource(call.session, at, args.frameId);
+      await t.pointer.moveTo({ to: m.source, purpose: 'user' }, call.signal);
+    }
+    const dx = args.dx ?? 0;
+    await t.pointer.scroll({ dx, dy: args.dy }, call.signal);
+    return { text: `${t.name}: sent ${Math.abs(args.dy) + Math.abs(dx)} wheel detents (dy ${args.dy}${dx ? `, dx ${dx}` : ''}).`, structured: { target: t.name, dy: args.dy, dx } };
+  },
+};
+
+/* ---- desktop_mouse_drag ----------------------------------------------------------------------- */
+
+const dragArgs = f.object({
+  target,
+  fromX: f.int({ min: 0, max: 65535 }), fromY: f.int({ min: 0, max: 65535 }),
+  toX: f.int({ min: 0, max: 65535 }), toY: f.int({ min: 0, max: 65535 }),
+  frameId, button,
+});
+const desktopMouseDrag: ToolDefinition<Infer<typeof dragArgs>> = {
+  name: 'desktop_mouse_drag',
+  description: `Press at fromX, fromY, move to toX, toY and release. The button is released whatever happens. ${COORDS}`,
+  input: dragArgs, scope: 'target', needs: ['pointer'], gates: ['input'], stateless: false, readOnly: false,
+  sendsInput: () => true,
+  async run(args, call) {
+    const t = need(call.target);
+    const a = t.frames.toSource(call.session, { x: args.fromX, y: args.fromY }, args.frameId);
+    const b = t.frames.toSource(call.session, { x: args.toX, y: args.toY }, args.frameId);
+    const o = await t.pointer.drag(a.source, b.source, (args.button ?? 'left') as PointerButton, call.signal);
+    const end = imagePos(t, a.record, o.position);
+    return {
+      text: `${t.name}: dragged from (${args.fromX}, ${args.fromY}) to (${end?.x ?? args.toX}, ${end?.y ?? args.toY}) in frame ${a.record.id} (${describeOutcome(o)}).`,
+      structured: { target: t.name, from: { x: args.fromX, y: args.fromY }, ...outcomeJson(t, o, a.record) },
+    };
+  },
+};
+
+/* ---- desktop_release_all ---------------------------------------------------------------------- */
+
+const releaseArgs = f.object({ target });
+const desktopReleaseAll: ToolDefinition<Infer<typeof releaseArgs>> = {
+  name: 'desktop_release_all',
+  description: 'Release every held key and mouse button on the target, whoever holds them.',
+  input: releaseArgs, scope: 'target', needs: [{ anyOf: ['keyboard', 'pointer'] }], gates: ['input'], stateless: false, readOnly: false,
+  sendsInput: () => true,
+  async run(_args, call): Promise<ToolResult> {
+    const t = need(call.target);
+    const keys = t.capabilities.has('keyboard') ? await t.keyboard.releaseAll(call.signal) : [];
+    const buttons = t.capabilities.has('pointer') ? await t.pointer.releaseAll(call.signal) : [];
+    const all = [...keys, ...buttons];
+    return {
+      text: all.length ? `${t.name}: released ${all.join(', ')}.` : `${t.name}: nothing was held.`,
+      structured: { target: t.name, released: all },
+    };
+  },
+};
+
+export const corePack: ToolPack = {
+  id: 'core',
+  apiVersion: 1,
+  kind: 'pack',
+  tools: () => [
+    desktopTargets, desktopStatus, desktopScreenshot, desktopKey, desktopType, desktopMouseMove,
+    desktopMouseClick, desktopMouseScroll, desktopMouseDrag, desktopReleaseAll,
+  ] as ToolDefinition[],
+};
+
+export type { Session, ToolCall };

@@ -1,0 +1,41 @@
+# Spikes
+
+Throwaway checks of assumptions the design rests on (design §0.2, §15.1). Each result is recorded with
+the command that produced it. A failed assumption amends the design before the phase that needs it.
+
+## Facts checked while writing the design (2026-12-14)
+
+Measured on the development workstation: Node v24.22.1, OpenSSL 3.5.9, Windows 11 26100.
+
+| Fact | Result |
+|---|---|
+| Single DES in Node's crypto | `des-ecb` is not available (`ERR_OSSL_EVP_UNSUPPORTED`), so VncAuth uses the pure-TypeScript DES in `src/rfb/des.ts` |
+| Triple DES with one key repeated | `des-ede3-ecb` with `K‖K‖K` reproduces single DES (key `0123456789ABCDEF`, plaintext `4E6F772069732074` → `3FA40E8A984D4815`). Used only as a test oracle |
+| Persistent zlib inflate | One `zlib.createInflate()` fed sync-flushed blocks delivers each block's complete output by the write callback; ZRLE needs no pure-JS inflate |
+| Anonymous-DH TLS | `ADH-AES256-GCM-SHA384:@SECLEVEL=0` with TLS 1.2 works Node to Node; VeNCrypt TLS subtypes remain deferred |
+| TightVNC on the workstation | TightVNC Server 2.8.90 (`tvnserver` service) announces `RFB 003.008`; a loopback connection gets security-type count 0, reason `Sorry, loopback connections are not enabled`. Enable loopback for the spikes or run them from a second machine |
+
+## Phase 0: TightVNC
+
+Run with `npm run build` first. The script needs an explicit host, port and password file and never
+runs from the build or the tests. Checks marked *input* send keyboard or pointer events and need
+`--allow-input`; prepare the remote desktop as the question says before running them.
+
+```sh
+node scripts/spike-tightvnc.mjs --host <host> --port 5900 --password-file <file> --check V1 --check V2 --check V3
+node scripts/spike-tightvnc.mjs --host <host> --port 5900 --password-file <file> --check V4 --allow-input
+```
+
+| ID | Assumption | Input | Command | Result | Date |
+|---|---|---|---|---|---|
+| V1 | SetPixelFormat RGBX accepted; ZRLE, CopyRect, Raw encoded; a sub-rectangle non-incremental request is covered | no | `--check V1` | *pending* | |
+| V2 | Without −239 the pointer is drawn into the framebuffer | no | `--check V2` | *pending* | |
+| V3 | No ExtendedDesktopSize (−308) screen list from TightVNC | no | `--check V3` | *pending* | |
+| V4 | Bare character keysyms; the server applies Shift (`VkKeyScanEx`) | yes | `--check V4 --allow-input` | *pending* | |
+| V5 | Service mode shows Winlogon/UAC; Ctrl+Alt+Del becomes a SAS; `SoftwareSASGeneration` needed? | yes | `--check V5 --allow-input` | *pending* | |
+| V6 | `XK_F15` maps to `VK_F15` and wakes a sleeping display | yes | `--check V6 --allow-input` | *pending* | |
+| V7 | `PointerPos` (−232) sent when requested without −239 | yes | `--check V7 --allow-input` | *pending* | |
+| V13 | With Caps Lock on, character keysyms keep their case | yes | `--check V13 --allow-input` | *pending* | |
+| V14 | Two-modifier combinations arrive as sent with the shifted keysym | yes | `--check V14 --allow-input` | *pending* | |
+| V15 | Non-ASCII keysyms (`é ß € ж`) arrive regardless of the layout | yes | `--check V15 --allow-input` | *pending* | |
+| V16 | Button bits 5 and 6 scroll horizontally | yes | `--check V16 --allow-input` | *pending* | |

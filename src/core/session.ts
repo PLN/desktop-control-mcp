@@ -1,0 +1,28 @@
+// Sessions (§3.3, §4.2): per-transport identity and gate ceiling. Closing one drops its frames and
+// releases every key and button it holds.
+import { randomUUID } from 'node:crypto';
+import type { Gate } from '../api/common.js';
+import type { Session, SessionInit } from '../api/frontend.js';
+
+export class SessionImpl implements Session {
+  readonly id: string;
+  readonly transport: string;
+  readonly ceiling: ReadonlySet<Gate>;
+  readonly client: string | undefined;
+  private closed = false;
+
+  constructor(init: SessionInit, private readonly onClose: (s: SessionImpl) => void) {
+    this.id = randomUUID().slice(0, 8);
+    this.transport = init.transport;
+    this.ceiling = new Set(init.ceiling);
+    this.client = init.client;
+  }
+
+  get isClosed(): boolean { return this.closed; }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.onClose(this);
+  }
+}
