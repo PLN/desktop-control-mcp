@@ -39,6 +39,14 @@ export interface PointerHost {
   cleared(ids: readonly string[]): void;
 }
 
+/**
+ * The fix for a relative-only pointer is on the target: an absolute pointing device (a USB tablet on a
+ * VM) makes the guest report absolute coordinates. Until then, buttons, scrolling and nudges at the
+ * current position work (§7.3).
+ */
+const ABSOLUTE_FIX =
+  'enable an absolute pointing device on the target (for a VM: the USB tablet, Proxmox "tablet: 1"), or move with desktop_mouse_move dx, dy and click without x, y';
+
 export class PointerAdapterImpl implements PointerAdapter {
   readonly trackState = new PointerTrackState();
   /**
@@ -58,7 +66,7 @@ export class PointerAdapterImpl implements PointerAdapter {
     const facet = this.facet();
     const route = routeMove(facet.mode(), this.host.config.mode);
     if (route === 'translated-relative') {
-      throw err('POINTER_ABSOLUTE_UNAVAILABLE', 'this target has a relative-only pointer, and moving it to a point arrives with the relative pointer engine', {
+      throw err('POINTER_ABSOLUTE_UNAVAILABLE', `this target has a relative-only pointer right now, so the pointer cannot be placed on a point; ${ABSOLUTE_FIX}`, {
         target: this.host.target, cause: 'translation_unavailable', input: 'not_sent',
       });
     }
@@ -192,7 +200,7 @@ export class PointerAdapterImpl implements PointerAdapter {
   async drag(from: Point, to: Point, button: PointerButton, signal: AbortSignal): Promise<MoveOutcome> {
     const facet = this.facet();
     if (routeMove(facet.mode(), this.host.config.mode) === 'translated-relative') {
-      throw err('POINTER_ABSOLUTE_UNAVAILABLE', 'drags on a relative-only pointer arrive with the relative pointer engine', {
+      throw err('POINTER_ABSOLUTE_UNAVAILABLE', `this target has a relative-only pointer right now, so a drag cannot start or end on a point; ${ABSOLUTE_FIX}`, {
         target: this.host.target, cause: 'translation_unavailable', input: 'not_sent',
       });
     }

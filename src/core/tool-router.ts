@@ -139,6 +139,7 @@ export class ToolRouterImpl implements ToolRouter {
           release?.();
           inputDone();
         }
+        result = withInputWarning(result, runtime.backend.facets.signal?.inputWarning?.() ?? null);
       } else {
         const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, signal: callSignal, log: this.o.log };
         result = await tool.run(parsed, call);
@@ -266,6 +267,20 @@ export class ToolRouterImpl implements ToolRouter {
       ...(error ? { code: error.code, cause: error.cause, input: error.input } : {}),
     });
   }
+}
+
+/**
+ * What the backend knows makes this input pointless or doubtful (a paused VM, a management lock) is
+ * said with the result, once: the input was sent, and the result does not pretend it acted (§8.2.1).
+ */
+function withInputWarning(r: ToolResult, warning: string | null): ToolResult {
+  if (!warning || r.isError) return r;
+  const prior = Array.isArray(r.structured?.warnings) ? (r.structured!.warnings as unknown[]) : [];
+  return {
+    ...r,
+    text: `${r.text}\nWarning: ${warning}`,
+    structured: { ...r.structured, warnings: [...prior, warning] },
+  };
 }
 
 function describeNeeds(tool: ToolDefinition): string {

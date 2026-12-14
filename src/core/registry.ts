@@ -128,6 +128,8 @@ export interface LoadOptions {
   env: NodeJS.ProcessEnv;
   backends: readonly BackendPlugin<any>[];
   redactor: Redactor;
+  /** The `pin` command: a pinned certFile that does not exist yet is not an error (§10.3). */
+  allowMissingPins?: boolean;
 }
 
 /** Reads DCM_TARGETS_FILE or DCM_TARGETS (one or the other). */
@@ -204,7 +206,7 @@ export function parseRegistry(rawText: string, source: string, opts: LoadOptions
     const ctx: ConfigContext = {
       target: name,
       secret: (spec: SecretSpec, field: string) => loadSecret(spec, `${label}.${field}`, `${name} ${field}`, opts.redactor, (w) => warnings.push(w), opts.env),
-      tls: (rawTls: unknown, field: string, allowPlain: boolean) => parseTlsSpec(rawTls, `${label}.${field}`, allowPlain),
+      tls: (rawTls: unknown, field: string, allowPlain: boolean) => parseTlsSpec(rawTls, `${label}.${field}`, allowPlain, opts.allowMissingPins ?? false),
       warn: (m: string) => warnings.push(`target ${name}: ${m}`),
     };
     let backendConfig: unknown;

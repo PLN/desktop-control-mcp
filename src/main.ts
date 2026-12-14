@@ -5,7 +5,8 @@ import { parseArgs } from 'node:util';
 import { runCallHttp } from './cli/call.js';
 import { runCheck } from './cli/check.js';
 import { runCallLocal, runTools } from './cli/local.js';
-import { buildCore, createServer, openCore, SERVER_NAME, SERVER_VERSION } from './compose.js';
+import { runPin } from './cli/pin.js';
+import { buildCore, builtinBackends, createServer, openCore, SERVER_NAME, SERVER_VERSION } from './compose.js';
 import { resolveBearer } from './core/bearer.js';
 import { ConfigError } from './core/errors.js';
 import { ProcessRedactor } from './core/redact.js';
@@ -21,6 +22,8 @@ Commands:
                               DCM_HTTP_BEARER_FILE, the credential dcm-http-bearer or DCM_HTTP_BEARER)
                               [--session <file>] [--json] [--out <file>]
   call --local <tool> [json]  Run one stateless tool in this process [--json] [--out <file>]
+  pin <target>                Fetch the certificate the target presents (unchecked), print its
+                              fingerprint, subject and validity, and write it to the target's certFile
 
 Configuration comes from the environment: DCM_TARGETS_FILE or DCM_TARGETS, DCM_STDIO_ARM, DCM_CLI_ARM,
 DCM_HTTP_PORT, DCM_HTTP_HOST, DCM_HTTP_ARM, DCM_HTTP_ALLOWED_ORIGINS, DCM_HTTP_MAX_SESSIONS,
@@ -126,8 +129,9 @@ async function main(argv: string[]): Promise<number> {
       }
     }
     case 'pin':
+      return runPin({ env: process.env, backends: builtinBackends, redactor: new ProcessRedactor(), target: rest[0], out });
     case 'pair':
-      throw new ConfigError(`${command}: not available in this build (no backend with TLS pinning or pairing yet)`);
+      throw new ConfigError(`${command}: not available in this build (no backend with pairing yet)`);
     default:
       throw new ConfigError(`unknown command "${command}"\n${USAGE}`);
   }

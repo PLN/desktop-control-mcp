@@ -6,8 +6,11 @@ import crypto from 'node:crypto';
 import net from 'node:net';
 import zlib from 'node:zlib';
 
-/** none-fail: security type None is chosen, then SecurityResult reports a failure. */
-export type MockSecurity = 'none' | 'vnc' | 'refuse' | 'too-many' | 'rfb33' | 'none-fail';
+/**
+ * none-fail: security type None is chosen, then SecurityResult reports a failure. vencrypt: only
+ * VeNCrypt (19) with the Plain subtype; vnc-vencrypt: VncAuth (2) and VeNCrypt (19) both offered.
+ */
+export type MockSecurity = 'none' | 'vnc' | 'refuse' | 'too-many' | 'rfb33' | 'none-fail' | 'vencrypt' | 'vnc-vencrypt';
 export type ZrleSub = 'auto' | 'raw' | 'solid' | 'packed' | 'plain-rle' | 'palette-rle';
 export interface MockScreen { id: number; x: number; y: number; width: number; height: number; flags: number }
 export interface Rect { x: number; y: number; width: number; height: number }
@@ -18,7 +21,9 @@ export type ClientMessage =
   | { type: 'fbur'; incremental: boolean; x: number; y: number; width: number; height: number }
   | { type: 'key'; down: boolean; keysym: number }
   | { type: 'pointer'; mask: number; x: number; y: number }
-  | { type: 'cut'; text: string };
+  | { type: 'cut'; text: string }
+  /** QEMU extended key event (type 255, submessage 0). */
+  | { type: 'qemukey'; down: boolean; keysym: number; keycode: number };
 
 /** One rectangle of an explicit update. */
 export type MockRect =
@@ -28,7 +33,11 @@ export type MockRect =
   | { kind: 'desktopsize'; width: number; height: number }
   | { kind: 'eds'; width: number; height: number; status?: number; screens: MockScreen[] }
   | { kind: 'pointerpos'; x: number; y: number }
-  | { kind: 'led'; state: number };
+  | { kind: 'led'; state: number }
+  /** QEMU Pointer Motion Change (-257): x is 1 for absolute, 0 for relative. */
+  | { kind: 'pointermode'; mode: 'absolute' | 'relative' }
+  /** QEMU Extended Key Event acknowledgement (-258). */
+  | { kind: 'qemukeys' };
 
 export interface MockRfbOptions {
   width: number;
@@ -41,9 +50,19 @@ export interface MockRfbOptions {
   encoding?: 'raw' | 'zrle';
   zrleSub?: ZrleSub;
   screens?: MockScreen[];
+  /** VeNCrypt Plain credentials the server accepts. */
+  plain?: { username: string; password: string };
+  /**
+   * QEMU mode: SetEncodings with -258, -257 or -261 is acknowledged in one update, as QEMU does.
+   * pointer is the guest's device mode; leds the LED bits (bit 0 scroll, bit 1 num, bit 2 caps).
+   */
+  qemu?: { pointer: 'absolute' | 'relative'; leds?: number; extendedKeys?: boolean };
 }
 
-const enc = { Raw: 0, CopyRect: 1, ZRLE: 16, DesktopSize: -223, ExtendedDesktopSize: -308, PointerPos: -232, QemuLed: -261 } as const;
+const enc = {
+  Raw: 0, CopyRect: 1, ZRLE: 16, DesktopSize: -223, ExtendedDesktopSize: -308, PointerPos: -232,
+  QemuPointerMotion: -257, QemuExtendedKey: -258, QemuLed: -261,
+} as const;
 
 function u16(n: number): Buffer { const b = Buffer.alloc(2); b.writeUInt16BE(n); return b; }
 function u32(n: number): Buffer { const b = Buffer.alloc(4); b.writeUInt32BE(n >>> 0); return b; }
@@ -112,7 +131,7 @@ class Conn {
 export class MockRfbServer {
   readonly messages: ClientMessage[] = [];
   /** Authentication attempts and their outcome. */
-  readonly auth: { ok: boolean }[] = [];
+  readonly auth: { ok: boolean; type?: 'plain'; username?: string }[] = [];
   width: number;
   height: number;
   fb: Uint8Array;
@@ -263,6 +282,24 @@ export class MockRfbServer {
     return n;
   }
 
+  /** QEMU mode: the guest switched its pointing device; announced through -257 to clients that asked. */
+  async setPointerMode(mode: 'absolute' | 'relative'): Promise<void> {
+    if (!this.opts.qemu) throw new Error('mock: not in QEMU mode');
+    this.opts.qemu.pointer = mode;
+    await this.sendUpdate([{ kind: 'pointermode', mode }]);
+  }
+
+  /** QEMU mode: new LED state, announced through -261. */
+  async setLeds(state: number): Promise<void> {
+    if (!this.opts.qemu) throw new Error('mock: not in QEMU mode');
+    this.opts.qemu.leds = state;
+    await this.sendUpdate([{ kind: 'led', state }]);
+  }
+
+  qemuKeys(): { down: boolean; keysym: number; keycode: number }[] {
+    return this.messages.filter((m): m is Extract<ClientMessage, { type: 'qemukey' }> => m.type === 'qemukey').map(({ down, keysym, keycode }) => ({ down, keysym, keycode }));
+  }
+
   /** Destroys every client connection. */
   kick(): void {
     for (const s of this.raw) s.destroy();
@@ -331,15 +368,17 @@ export class MockRfbServer {
         sock.end(Buffer.concat([Buffer.from([0]), u32(reason.length), reason]));
         return;
       }
-      const offered = sec === 'none' || sec === 'none-fail' ? 1 : 2;
-      sock.write(Buffer.from([1, offered]));
-      const chosen = (await rd.read(1))[0];
-      if (chosen !== offered) { sock.end(); return; }
-      if (offered === 2) {
+      const types = sec === 'none' || sec === 'none-fail' ? [1] : sec === 'vencrypt' ? [19] : sec === 'vnc-vencrypt' ? [2, 19] : [2];
+      sock.write(Buffer.from([types.length, ...types]));
+      const chosen = (await rd.read(1))[0]!;
+      if (!types.includes(chosen)) { sock.end(); return; }
+      if (chosen === 19) {
+        if (!(await this.veNCryptPlain(sock, rd))) return;
+      } else if (chosen === 2) {
         const challenge = crypto.randomBytes(16);
         sock.write(challenge);
         const response = await rd.read(16);
-        const ok = sec === 'vnc' && expectedVncResponse(this.opts.password ?? '', challenge).equals(response);
+        const ok = (sec === 'vnc' || sec === 'vnc-vencrypt') && expectedVncResponse(this.opts.password ?? '', challenge).equals(response);
         this.auth.push({ ok });
         if (!ok) {
           const reason = Buffer.from(sec === 'too-many' ? 'Too many authentication failures' : 'Authentication failed', 'latin1');
@@ -367,6 +406,29 @@ export class MockRfbServer {
     }
   }
 
+  /** VeNCrypt 0.2 with the Plain subtype (256) only. Returns false after a failure was sent. */
+  private async veNCryptPlain(sock: net.Socket, rd: SocketReader): Promise<boolean> {
+    sock.write(Buffer.from([0, 2]));
+    const v = await rd.read(2);
+    if (v[0] !== 0 || v[1] !== 2) { sock.end(Buffer.from([1])); return false; }
+    sock.write(Buffer.concat([Buffer.from([0, 1]), u32(256)]));
+    const sub = (await rd.read(4)).readUInt32BE(0);
+    if (sub !== 256) { sock.end(Buffer.from([0])); return false; }
+    sock.write(Buffer.from([1]));
+    const lens = await rd.read(8);
+    const username = (await rd.read(lens.readUInt32BE(0))).toString('utf8');
+    const password = (await rd.read(lens.readUInt32BE(4))).toString('utf8');
+    const want = this.opts.plain;
+    const ok = !!want && want.username === username && want.password === password;
+    this.auth.push({ ok, type: 'plain', username });
+    if (!ok) {
+      const reason = Buffer.from('Authentication failed', 'latin1');
+      sock.end(Buffer.concat([u32(1), u32(reason.length), reason]));
+      return false;
+    }
+    return true;
+  }
+
   private async messageLoop(c: Conn, rd: SocketReader): Promise<void> {
     for (;;) {
       const type = (await rd.read(1))[0];
@@ -385,6 +447,15 @@ export class MockRfbServer {
           const out: number[] = [];
           for (let i = 0; i < n; i++) out.push(list.readInt32BE(i * 4));
           this.record({ type: 'encodings', list: out });
+          const q = this.opts.qemu;
+          if (q) {
+            // QEMU acknowledges its pseudo-encodings right away, in one update.
+            const acks: MockRect[] = [];
+            if (out.includes(enc.QemuExtendedKey) && q.extendedKeys !== false) acks.push({ kind: 'qemukeys' });
+            if (out.includes(enc.QemuPointerMotion)) acks.push({ kind: 'pointermode', mode: q.pointer });
+            if (out.includes(enc.QemuLed)) acks.push({ kind: 'led', state: q.leds ?? 0 });
+            if (acks.length) await c.serial(async () => this.write(c, await this.buildUpdate(c, acks)));
+          }
           break;
         }
         case 3: {
@@ -413,6 +484,12 @@ export class MockRfbServer {
           const b = await rd.read(7);
           const text = await rd.read(b.readUInt32BE(3));
           this.record({ type: 'cut', text: text.toString('latin1') });
+          break;
+        }
+        case 255: {
+          const b = await rd.read(11);
+          if (b[0] !== 0 || !this.opts.qemu) { c.sock.destroy(); return; }
+          this.record({ type: 'qemukey', down: b.readUInt16BE(1) !== 0, keysym: b.readUInt32BE(3), keycode: b.readUInt32BE(7) });
           break;
         }
         default:
@@ -507,6 +584,12 @@ export class MockRfbServer {
           break;
         case 'led':
           parts.push(rectHeader(0, 0, 0, 0, enc.QemuLed), Buffer.from([r.state]));
+          break;
+        case 'pointermode':
+          parts.push(rectHeader(r.mode === 'absolute' ? 1 : 0, 0, this.width, this.height, enc.QemuPointerMotion));
+          break;
+        case 'qemukeys':
+          parts.push(rectHeader(0, 0, 0, 0, enc.QemuExtendedKey));
           break;
       }
     }

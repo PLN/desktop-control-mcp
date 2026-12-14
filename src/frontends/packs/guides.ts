@@ -99,6 +99,8 @@ const GUIDES: readonly Guide[] = [
       'Firmware screens appear for seconds only. Turn the machine on with desktop_power, then press the setup key (often F2, Del or Esc) repeatedly with desktop_key while watching with desktop_wait_for { changed: true }.',
       'Firmware menus have no pointer: use arrow keys, Enter and Esc.',
       'The screen size changes between firmware and the operating system: take a new screenshot after each change.',
+      'On a Proxmox VM, keys reach the firmware as scancodes of a physical keyboard; Esc during the first seconds opens the boot menu of both SeaBIOS and OVMF.',
+      'Pointer mode can change during boot (firmware and installers often use a relative mouse): moves to a point then fail with a hint, while clicks without x, y and dx, dy moves still work.',
     ].join('\n'),
   },
   {
@@ -108,7 +110,9 @@ const GUIDES: readonly Guide[] = [
     body: () => [
       'desktop_power acts on the machine itself. off and reset are destructive and need confirm set to the target name.',
       'desktop_media_mount attaches an image as a virtual drive and reports what the remote side reads back; desktop_media_eject removes it.',
-      'Power and media state is part of desktop_status.',
+      'Power and media state is part of desktop_status. Power actions wait for the machine and report the state it is in afterwards, which may not be the one asked for.',
+      'To boot an installer: desktop_media_list, desktop_media_mount, then desktop_power reset (or on) and pick the drive in the boot menu.',
+      'A paused VM shows a frozen picture and ignores input; desktop_status and every input result say so. Resume it with desktop_power resume.',
     ].join('\n'),
   },
 ];

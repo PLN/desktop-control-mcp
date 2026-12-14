@@ -4,9 +4,11 @@ An MCP server that lets an agent see and operate remote desktops: screenshots wh
 coordinate space, keyboard and pointer input with ordering and release guarantees, and a passive
 status that never logs in. Licensed under Apache-2.0.
 
-**Status: Phase 1b.** One backend (`vnc`, RFB 3.8 with `None` and `VncAuth`; Raw, CopyRect and ZRLE),
-MCP on stdio or Streamable HTTP, named displays, host OCR through `tesseract`, and the `core`,
-`vision`, `keep-awake`, `clipboard` and `guides` tool packs. Proxmox, PiKVM, RDP and Moonlight are
+**Status: Phase 2a.** Two backends: `vnc` (RFB 3.8 with `None` and `VncAuth`; Raw, CopyRect and
+ZRLE) and `proxmox` (VM consoles through the PVE API and its `vncwebsocket`, with QEMU extended key
+events, guest-decided pointer mode, power actions and ISO media). MCP on stdio or Streamable HTTP,
+named displays, host OCR through `tesseract`, and the `core`, `vision`, `keep-awake`, `clipboard`,
+`power`, `media` and `guides` tool packs. The relative pointer engine, PiKVM, RDP and Moonlight are
 later phases of the design.
 
 ## Requirements
@@ -46,6 +48,34 @@ chosen explicitly and is logged as unencrypted at startup.
 }
 ```
 
+A Proxmox VM is reached through the PVE API with an API token; the token needs `VM.Console` and
+`VM.Audit`, plus `VM.PowerMgmt` for power, and `VM.Config.CDROM` and `Datastore.Audit` for media.
+`tls` is `verify`, `pin` (run `desktop-control-mcp pin <target>` once to write `certFile`) or
+`insecure`; `node` may be omitted and is then found, also after a migration.
+
+```json
+{
+  "targets": {
+    "lab-vm": {
+      "backend": "proxmox",
+      "armInput": true,
+      "armPower": true,
+      "armMedia": true,
+      "proxmox": {
+        "apiUrl": "https://pve.example.net:8006",
+        "vmid": 104,
+        "tokenId": "automation@pve!desktop",
+        "tokenSecretFile": "/etc/desktop-control/pve-token",
+        "tls": { "mode": "pin", "certFile": "/etc/desktop-control/pve.pem" },
+        "powerActions": ["on", "shutdown", "reboot", "reset", "off"],
+        "isoStorage": "local",
+        "cdromSlot": "ide2"
+      }
+    }
+  }
+}
+```
+
 Input is off unless armed twice: the target's `armInput` and the session ceiling
 (`DCM_STDIO_ARM`, `DCM_CLI_ARM`: default all gates; `DCM_HTTP_ARM`: default none). A target that is
 not armed is look-only.
@@ -73,7 +103,7 @@ reading order, and otherwise the whole framebuffer is `all`.
 | `DCM_LOG_LEVEL`, `DCM_LOG_FORMAT` | `debug`/`info`/`warn`/`error`; `json` (default) or `text`. Logs go to stderr |
 | `DCM_TOOL_TIMEOUT_MS` | Default deadline of one tool call (60 000) |
 | `DCM_MAX_FRAMEBUFFER_PIXELS` | Largest framebuffer accepted (33 177 600, i.e. 7680 x 4320) |
-| `DCM_PACKS` | Tool packs to load (`core,vision,keep-awake,clipboard,guides`; `core` is required) |
+| `DCM_PACKS` | Tool packs to load (`core,vision,keep-awake,clipboard,power,media,guides`; `core` is required) |
 
 There is no `.env` loader; use `node --env-file`, the service manager or the container environment.
 
@@ -84,6 +114,7 @@ desktop-control-mcp                       # serve MCP on stdio, or on HTTP with 
 desktop-control-mcp tools [--json]        # the tools this configuration exposes, per ceiling
 desktop-control-mcp check [--probe]       # validate the registry; --probe: passive reachability
 desktop-control-mcp call --local desktop_screenshot '{"maxWidth":1280}' --out shot.jpg
+desktop-control-mcp pin lab-vm            # fetch the target's certificate once, print it, write certFile
 
 # against a running HTTP server: one session across invocations
 desktop-control-mcp call desktop_screenshot '{}' --session s.json --out shot.jpg
@@ -112,7 +143,9 @@ unit with `DynamicUser=` and `LoadCredential=`. `node scripts/gen-notices.mjs` w
 - **vision:** `desktop_read_text`, `desktop_click_text` (with OCR), `desktop_wait_for` (`text`,
   `gone`, `changed`, `picture`).
 - **keep-awake:** `desktop_keep_awake`. **clipboard:** `desktop_clipboard_get`,
-  `desktop_clipboard_set`, `desktop_paste`. **guides:** MCP prompts and `desktop_guide`.
+  `desktop_clipboard_set`, `desktop_paste`. **power:** `desktop_power` (`off` and `reset` need
+  `confirm` set to the target name). **media:** `desktop_media_list`, `desktop_media_mount`,
+  `desktop_media_eject`. **guides:** MCP prompts and `desktop_guide`.
 
 Mouse coordinates are always pixels of an image this server returned, named by its `frameId`; the
 server maps them to the screen. Held keys and buttons belong to the session that pressed them and are

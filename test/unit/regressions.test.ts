@@ -89,6 +89,21 @@ test('key table: the irregular keysyms are pinned', () => {
   assert.equal(KEY_TABLE.get('Tab')?.shifted, undefined);
 });
 
+test('key table: the irregular QEMU key numbers are pinned (keycodemapdb qnum, V18)', () => {
+  const pins: Record<string, number> = {
+    // High function keys do not follow F1..F12.
+    F13: 0x5d, F14: 0x5e, F15: 0x5f,
+    // Multi-byte set-1 sequences no "E0 prefix sets bit 7" rule produces; PrintScreen is 0xB7, not 0x54.
+    PrintScreen: 0xb7, Pause: 0xc6,
+    // E0-prefixed keys: bit 7 set.
+    ControlRight: 0x9d, AltRight: 0xb8, MetaLeft: 0xdb, MetaRight: 0xdc, NumpadEnter: 0x9c, ArrowUp: 0xc8, Delete: 0xd3,
+    // Right Shift is not extended.
+    ShiftRight: 0x36,
+  };
+  for (const [code, qnum] of Object.entries(pins)) assert.equal(KEY_TABLE.get(code as never)?.qnum, qnum, code);
+  for (const [code, row] of KEY_TABLE) assert.ok(row.qnum !== undefined && row.qnum > 0, `${code} has a qnum`);
+});
+
 test('KeyStrokeMapper: a key-up repeats the keysym of its key-down even after the modifier went up', () => {
   const m = new KeyStrokeMapper();
   m.noteDown('ShiftLeft', m.downKeysym('ShiftLeft'));

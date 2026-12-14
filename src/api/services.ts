@@ -225,6 +225,8 @@ export interface ClipboardService {
 export interface PowerService {
   actions(): readonly PowerAction[];
   budgetMs(action: PowerAction): number;
+  /** INVALID_ARGUMENT (out_of_range) for an action this target does not offer. Sends nothing. */
+  check(action: PowerAction): void;
   state(signal: AbortSignal): Promise<PowerReading>;
   perform(action: PowerAction, signal: AbortSignal): Promise<PowerReading>;
 }

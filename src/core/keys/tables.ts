@@ -1,8 +1,8 @@
 // Key table: DOM code -> X11 keysym, unshifted and shifted on the US layout (§7.1).
 //
 // Keysym values are those of X.Org's keysymdef.h and XF86keysym.h (MIT); see NOTICE. The QEMU key
-// number (qnum) and Windows virtual-key columns are generated from keycodemapdb when the backends that
-// need them arrive (proxmox, Phase 2a; moonlight, Phase 4). Phase 1 needs keysyms only.
+// number (qnum) column is generated from keycodemapdb (BSD-3-Clause option) by scripts/gen-key-tables.mjs;
+// the Windows virtual-key column follows with the moonlight backend (Phase 4).
 import type { DomCode } from '../../api/keys.js';
 
 export interface KeyRow {
@@ -10,7 +10,42 @@ export interface KeyRow {
   keysym: number;
   /** Keysym on the US layout with Shift, where it differs. */
   shifted?: number;
+  /**
+   * QEMU key number: the XT set-1 make code, with bit 7 set for 0xE0-prefixed keys (§8.2.2). Sent in
+   * the QEMU extended key event, so the guest sees the key position as from a physical keyboard.
+   */
+  qnum?: number;
 }
+
+// The generated block below is replaced by `node scripts/gen-key-tables.mjs <keymaps.csv> --write`.
+// BEGIN GENERATED qnum: scripts/gen-key-tables.mjs from keycodemapdb data/keymaps.csv
+// (commit 54788039c0b3486a8883090d6736c2500177af29, BSD-3-Clause option). Override: PrintScreen 0xb7 (V18).
+export const QNUM: Readonly<Record<DomCode, number>> = {
+  KeyA: 0x1e, KeyB: 0x30, KeyC: 0x2e, KeyD: 0x20, KeyE: 0x12, KeyF: 0x21,
+  KeyG: 0x22, KeyH: 0x23, KeyI: 0x17, KeyJ: 0x24, KeyK: 0x25, KeyL: 0x26,
+  KeyM: 0x32, KeyN: 0x31, KeyO: 0x18, KeyP: 0x19, KeyQ: 0x10, KeyR: 0x13,
+  KeyS: 0x1f, KeyT: 0x14, KeyU: 0x16, KeyV: 0x2f, KeyW: 0x11, KeyX: 0x2d,
+  KeyY: 0x15, KeyZ: 0x2c, Digit0: 0x0b, Digit1: 0x02, Digit2: 0x03, Digit3: 0x04,
+  Digit4: 0x05, Digit5: 0x06, Digit6: 0x07, Digit7: 0x08, Digit8: 0x09, Digit9: 0x0a,
+  Minus: 0x0c, Equal: 0x0d, BracketLeft: 0x1a, BracketRight: 0x1b, Backslash: 0x2b, Semicolon: 0x27,
+  Quote: 0x28, Backquote: 0x29, Comma: 0x33, Period: 0x34, Slash: 0x35, IntlBackslash: 0x56,
+  Enter: 0x1c, Tab: 0x0f, Space: 0x39, Backspace: 0x0e, Escape: 0x01, Insert: 0xd2,
+  Delete: 0xd3, Home: 0xc7, End: 0xcf, PageUp: 0xc9, PageDown: 0xd1, ArrowUp: 0xc8,
+  ArrowDown: 0xd0, ArrowLeft: 0xcb, ArrowRight: 0xcd, ShiftLeft: 0x2a, ShiftRight: 0x36, ControlLeft: 0x1d,
+  ControlRight: 0x9d, AltLeft: 0x38, AltRight: 0xb8, MetaLeft: 0xdb, MetaRight: 0xdc, CapsLock: 0x3a,
+  NumLock: 0x45, ScrollLock: 0x46, ContextMenu: 0xdd, PrintScreen: 0xb7, Pause: 0xc6, F1: 0x3b,
+  F2: 0x3c, F3: 0x3d, F4: 0x3e, F5: 0x3f, F6: 0x40, F7: 0x41,
+  F8: 0x42, F9: 0x43, F10: 0x44, F11: 0x57, F12: 0x58, F13: 0x5d,
+  F14: 0x5e, F15: 0x5f, F16: 0x55, F17: 0x83, F18: 0xf7, F19: 0x84,
+  F20: 0x5a, F21: 0x74, F22: 0xf9, F23: 0x6d, F24: 0x6f, Numpad0: 0x52,
+  Numpad1: 0x4f, Numpad2: 0x50, Numpad3: 0x51, Numpad4: 0x4b, Numpad5: 0x4c, Numpad6: 0x4d,
+  Numpad7: 0x47, Numpad8: 0x48, Numpad9: 0x49, NumpadDecimal: 0x53, NumpadAdd: 0x4e, NumpadSubtract: 0x4a,
+  NumpadMultiply: 0x37, NumpadDivide: 0xb5, NumpadEnter: 0x9c, NumpadEqual: 0x59, AudioVolumeMute: 0xa0, AudioVolumeDown: 0xae,
+  AudioVolumeUp: 0xb0, MediaPlayPause: 0xa2, MediaStop: 0xa4, MediaTrackNext: 0x99, MediaTrackPrevious: 0x90, BrowserBack: 0xea,
+  BrowserForward: 0xe9, BrowserRefresh: 0xe7, BrowserHome: 0xb2, BrowserSearch: 0xe5, Power: 0xde, Sleep: 0xdf,
+  WakeUp: 0xe3,
+};
+// END GENERATED qnum
 
 const rows: Array<[DomCode, number, number?]> = [
   // Letters: lower case unshifted, upper case shifted.
@@ -43,7 +78,7 @@ const rows: Array<[DomCode, number, number?]> = [
 ];
 
 export const KEY_TABLE: ReadonlyMap<DomCode, KeyRow> = new Map(
-  rows.map(([code, keysym, shifted]) => [code, shifted === undefined ? { keysym } : { keysym, shifted }]),
+  rows.map(([code, keysym, shifted]) => [code, { keysym, ...(shifted !== undefined ? { shifted } : {}), qnum: QNUM[code] }]),
 );
 
 export const DOM_CODES: readonly DomCode[] = rows.map(([code]) => code);

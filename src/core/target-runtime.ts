@@ -124,8 +124,8 @@ export class TargetRuntimeImpl implements TargetHandle {
       cleared,
     });
     this.clipboard = new ClipboardServiceImpl(this.name, clock, () => backend.facets.clipboard, this.keyboard);
-    this.power = new PowerServiceImpl(this.name, () => backend.facets.power);
-    this.media = new MediaServiceImpl(this.name, () => backend.facets.media);
+    this.power = new PowerServiceImpl(this.name, () => backend.facets.power, this.lock);
+    this.media = new MediaServiceImpl(this.name, () => backend.facets.media, this.lock);
     this.keepAwake = new KeepAwakeImpl({
       target: this.name, clock, log: deps.log, capabilities: this.capabilities, gate: this.gate, lock: this.lock,
       pointer: this.pointer, keyboard: this.keyboard,
@@ -154,6 +154,9 @@ export class TargetRuntimeImpl implements TargetHandle {
       this.pointer.invalidate();
     });
     backend.on('displays', () => { this.layoutRev_++; });
+    // The remote side switched the pointer mode (a QEMU guest loading its tablet driver): the tracked
+    // position belongs to the other mode and is forgotten (§8.2.3).
+    backend.on('pointerMode', () => { this.pointer.invalidate(); });
     backend.on('disconnected', ({ error }) => this.onDisconnected(error));
   }
 

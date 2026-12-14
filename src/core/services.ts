@@ -1,8 +1,9 @@
-// Clipboard, power and media services (§4.5): thin wrappers that add size limits, charset handling
-// and CAPABILITY_UNAVAILABLE. Arm gates are the router's job, not theirs.
+// Clipboard, power and media services (§4.5): thin wrappers that add size limits, charset handling,
+// the TargetLock for operations that wait on the remote side, and CAPABILITY_UNAVAILABLE. Arm gates
+// are the router's job, not theirs.
 import type { Clock } from '../api/common.js';
 import type { ClipboardFacet, MediaFacet, MediaImage, MediaState, PowerAction, PowerFacet, PowerReading } from '../api/facets.js';
-import type { ClipboardService, KeyboardService, MediaService, PowerService } from '../api/services.js';
+import type { ClipboardService, KeyboardService, MediaService, PowerService, TargetLock } from '../api/services.js';
 import { err, isControlError, override, toControlError } from './errors.js';
 import { parseCombo } from './keys/names.js';
 
@@ -72,17 +73,36 @@ export class ClipboardServiceImpl implements ClipboardService {
   }
 }
 
+/**
+ * Power and media operations wait on the remote side for seconds to minutes. They hold the TargetLock
+ * meanwhile (§4.3): input tools on the target fail fast with TARGET_BUSY, keep-awake skips its turn,
+ * screenshots and status still work.
+ */
+async function locked<T>(lock: TargetLock, holder: string, fn: () => Promise<T>): Promise<T> {
+  const release = lock.acquire(holder);
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
 export class PowerServiceImpl implements PowerService {
-  constructor(private readonly target: string, private readonly facet: () => PowerFacet | undefined) {}
+  constructor(private readonly target: string, private readonly facet: () => PowerFacet | undefined, private readonly lock: TargetLock) {}
   actions(): readonly PowerAction[] { return this.facet()?.actions ?? []; }
   budgetMs(action: PowerAction): number { return this.facet()?.budgetMs(action) ?? 60_000; }
   state(signal: AbortSignal): Promise<PowerReading> { return this.require().state(signal); }
-  perform(action: PowerAction, signal: AbortSignal): Promise<PowerReading> {
+  /** Refuses an action the target does not offer, before anything is sent. */
+  check(action: PowerAction): void {
     const f = this.require();
     if (!f.actions.includes(action)) {
       throw err('INVALID_ARGUMENT', `power action "${action}" is not available on this target (actions: ${f.actions.join(', ')})`, { target: this.target, cause: 'out_of_range' });
     }
-    return f.perform(action, signal);
+  }
+  async perform(action: PowerAction, signal: AbortSignal): Promise<PowerReading> {
+    this.check(action);
+    const f = this.require();
+    return locked(this.lock, `desktop_power ${action}`, () => f.perform(action, signal));
   }
   private require(): PowerFacet {
     const f = this.facet();
@@ -92,18 +112,25 @@ export class PowerServiceImpl implements PowerService {
 }
 
 export class MediaServiceImpl implements MediaService {
-  constructor(private readonly target: string, private readonly facet: () => MediaFacet | undefined) {}
+  constructor(private readonly target: string, private readonly facet: () => MediaFacet | undefined, private readonly lock: TargetLock) {}
   list(signal: AbortSignal): Promise<readonly MediaImage[]> { return this.require().list(signal); }
   state(signal: AbortSignal): Promise<MediaState> { return this.require().state(signal); }
   async mount(imageId: string, opts: { mode?: 'cdrom' | 'flash'; readOnly?: boolean }, signal: AbortSignal): Promise<MediaState> {
     const f = this.require();
-    const images = await f.list(signal);
-    if (!images.some((i) => i.id === imageId)) {
-      throw err('MEDIA_NOT_FOUND', `there is no image "${imageId}" on this target`, { target: this.target, next: [{ tool: 'desktop_media_list', args: { target: this.target } }] });
-    }
-    return f.mount(imageId, opts, signal);
+    return locked(this.lock, 'desktop_media_mount', async () => {
+      // Only an id the list call returned reaches the remote configuration: nothing typed by a
+      // caller is passed on unchecked (§8.2.4).
+      const images = await f.list(signal);
+      if (!images.some((i) => i.id === imageId)) {
+        throw err('MEDIA_NOT_FOUND', `there is no image "${imageId}" on this target`, { target: this.target, next: [{ tool: 'desktop_media_list', args: { target: this.target } }] });
+      }
+      return f.mount(imageId, opts, signal);
+    });
   }
-  eject(signal: AbortSignal): Promise<MediaState> { return this.require().eject(signal); }
+  eject(signal: AbortSignal): Promise<MediaState> {
+    const f = this.require();
+    return locked(this.lock, 'desktop_media_eject', () => f.eject(signal));
+  }
   private require(): MediaFacet {
     const f = this.facet();
     if (!f) throw err('CAPABILITY_UNAVAILABLE', 'this target has no virtual media', { target: this.target, cause: 'no_facet' });

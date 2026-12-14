@@ -1,10 +1,11 @@
 // desktop_status (§4.4): is this target usable right now, and if not, why. Changes nothing.
 import type { Clock, Gate } from '../api/common.js';
 import type { ErrorBody } from '../api/errors.js';
-import type { PictureReading } from '../api/facets.js';
+import type { PictureReading, PowerReading } from '../api/facets.js';
 import type { Session } from '../api/frontend.js';
 import type { TargetStatus } from '../api/services.js';
 import { ALL_GATES } from './arm.js';
+import { toControlError } from './errors.js';
 import type { TargetRuntimeImpl } from './target-runtime.js';
 
 export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signal: AbortSignal, clock: Clock): Promise<TargetStatus> {
@@ -28,11 +29,16 @@ export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signa
   const armed = Object.fromEntries(ALL_GATES.map((g) => [g, rt.armed(g, session)])) as Record<Gate, boolean>;
   const held = rt.gate.held().map((h) => ({ ...h, releasesInMs: Math.max(0, Math.round(rt.config.heldInputMaxMs - (now - h.ownerSeenAt))) }));
   const leds = facets.keyboard?.leds?.() ?? null;
+  // Power and media are read-only management-API reads; a failure is shown, not thrown (§4.4).
+  const [power, media] = await Promise.all([
+    facets.power ? facets.power.state(signal).catch((e: unknown): { unavailable: string } => ({ unavailable: toControlError(e).body.situation })) : undefined,
+    facets.media ? facets.media.state(signal).catch((e: unknown): { error: string } => ({ error: toControlError(e).body.situation })) : undefined,
+  ]);
 
   const status: TargetStatus = {
     target: rt.name,
     backend: rt.entry.plugin.id,
-    verdict: verdict(probe.reachable, picture, rt.backend.session().state, held.length, probe.error),
+    verdict: withPower(verdict(probe.reachable, picture, rt.backend.session().state, held.length, probe.error), power, leds?.caps === true && facets.keyboard?.textPath === 'layout'),
     reachable: probe.reachable,
     session: rt.sessionInfo(),
     picture,
@@ -62,7 +68,24 @@ export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signa
     transport: rt.entry.transport,
   };
   if (probe.error) status.error = probe.error;
+  if (power) status.power = power;
+  if (media) status.media = media;
   return status;
+}
+
+/**
+ * A paused VM shows a frozen picture and ignores input; a lock means the management side is busy with
+ * the machine (backup, migration). Both lead the verdict, which otherwise reads "ready" (§8.2.1).
+ */
+function withPower(base: string, power: PowerReading | { unavailable: string } | undefined, capsOn: boolean): string {
+  let v = base;
+  if (power && 'state' in power) {
+    if (power.state === 'paused') v = 'paused: the VM is paused; the picture is frozen and input has no effect';
+    else if (power.state === 'suspended' && !v.startsWith('unreachable')) v = `suspended: the guest is asleep; a key press may wake it (${v})`;
+    if (power.detail) v += `; ${power.detail}`;
+  }
+  if (capsOn) v += '; Caps Lock is on at the target, so typed letters are inverted';
+  return v;
 }
 
 function verdict(reachable: boolean, picture: PictureReading, session: string, held: number, error?: ErrorBody): string {

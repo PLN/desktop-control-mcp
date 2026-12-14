@@ -10,8 +10,8 @@ import { abortError, RfbError } from './errors.js';
 import { Framebuffer, isBlank, type FbRect } from './framebuffer.js';
 import { rfbHandshake, type ServerInit } from './handshake.js';
 import {
-  clientCutText, Encoding, framebufferUpdateRequest, keyEvent, latin1Decode, pointerEvent, RGBX_FORMAT,
-  ServerMsg, setEncodings, setPixelFormat,
+  clientCutText, Encoding, framebufferUpdateRequest, keyEvent, latin1Decode, pointerEvent, qemuExtendedKeyEvent,
+  RGBX_FORMAT, ServerMsg, setEncodings, setPixelFormat,
 } from './messages.js';
 import { StreamReader } from './reader.js';
 
@@ -19,6 +19,8 @@ export interface RfbConnectionOptions {
   stream: ByteStream;
   /** Returns the VNC password; absent for security type None. */
   password?: () => string;
+  /** VeNCrypt Plain credentials; chosen only inside verified TLS (§8.1.2). */
+  plain?: () => { username: string; password: string };
   shared: boolean;
   /** Encodings to announce in SetEncodings, in preference order, pseudo-encodings included. */
   encodings: readonly number[];
@@ -51,12 +53,21 @@ export interface RfbFrame {
   freshness: Freshness;
 }
 
+export type RfbPointerMode = 'absolute' | 'relative';
+export interface RfbLeds { scroll: boolean; num: boolean; caps: boolean }
+
 export interface RfbEvents {
   resize: { width: number; height: number; epoch: number };
   screens: { screens: readonly RfbScreen[] | null; rev: number };
   pointerPos: { x: number; y: number; seq: number };
   cutText: { text: string; receivedAt: number; truncated: boolean };
   bell: Record<string, never>;
+  /** QEMU Pointer Motion Change (-257): the guest's pointing device is absolute or relative now. */
+  pointerMode: { mode: RfbPointerMode };
+  /** QEMU LED State (-261). */
+  leds: RfbLeds;
+  /** The server acknowledged QEMU Extended Key Event (-258). */
+  qemuExtendedKeys: Record<string, never>;
   closed: { error?: Error };
 }
 
@@ -82,7 +93,7 @@ export class RfbConnection {
   readonly init: ServerInit;
   private readonly reader: StreamReader;
   private readonly stream: ByteStream;
-  private readonly opts: Required<Omit<RfbConnectionOptions, 'password' | 'signal' | 'stream'>>;
+  private readonly opts: Required<Omit<RfbConnectionOptions, 'password' | 'plain' | 'signal' | 'stream'>>;
   private readonly now: () => number;
   private readonly zrle = new ZrleDecoder();
   private fb: Framebuffer;
@@ -102,6 +113,10 @@ export class RfbConnection {
   private pointerSeq = 0;
   private cutText_: { text: string; receivedAt: number } | null = null;
   private lastPixelEncoding: string | null = null;
+  private qemuExtendedKeys_ = false;
+  private pointerMode_: RfbPointerMode | null = null;
+  private leds_: RfbLeds | null = null;
+  private updatesSeen = 0;
 
   private inMessage = false;
   private incrementalOutstanding = false;
@@ -151,7 +166,12 @@ export class RfbConnection {
   /** Runs the handshake, sets the pixel format and encodings, and requests the first frame. */
   static async open(opts: RfbConnectionOptions): Promise<RfbConnection> {
     const reader = new StreamReader(opts.stream);
-    const handshake = { shared: opts.shared, ...(opts.password ? { password: opts.password } : {}), ...(opts.signal ? { signal: opts.signal } : {}) };
+    const handshake = {
+      shared: opts.shared,
+      ...(opts.password ? { password: opts.password } : {}),
+      ...(opts.plain ? { plain: opts.plain } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    };
     let conn: RfbConnection | null = null;
     try {
       const init = await rfbHandshake(reader, handshake);
@@ -184,6 +204,32 @@ export class RfbConnection {
   get cutText(): { text: string; receivedAt: number } | null { return this.cutText_; }
   get refreshEstimateMs(): number { return this.measuredRefreshMs; }
   get updateRequestsWritten(): number { return this.requestsWritten; }
+  /** The server announced QEMU Extended Key Event (-258): qemuKeyEvent() may be used. */
+  get qemuExtendedKeys(): boolean { return this.qemuExtendedKeys_; }
+  /** The mode QEMU last announced through -257; null when it never did. */
+  get pointerMode(): RfbPointerMode | null { return this.pointerMode_; }
+  /** The LED state QEMU last announced through -261; null when it never did. */
+  get leds(): RfbLeds | null { return this.leds_ ? { ...this.leds_ } : null; }
+
+  /**
+   * Resolves true once the first FramebufferUpdate message of the connection has been read (QEMU
+   * acknowledges its pseudo-encodings in one), false after timeoutMs or when the connection ends.
+   */
+  whenFirstUpdate(timeoutMs: number): Promise<boolean> {
+    if (this.updatesSeen > 0) return Promise.resolve(true);
+    if (this.closedError) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let listener: UpdateListener | null = null;
+      const finish = (v: boolean) => {
+        clearTimeout(timer);
+        if (listener) this.listeners.delete(listener);
+        resolve(v);
+      };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      listener = { end: () => finish(true), closed: () => finish(false) };
+      this.listeners.add(listener);
+    });
+  }
 
   describe(): string {
     const enc = this.lastPixelEncoding ? `, ${this.lastPixelEncoding}` : '';
@@ -209,6 +255,10 @@ export class RfbConnection {
 
   // An input event whose signal aborts while it waits behind earlier writes is never written.
   keyEvent(keysym: number, down: boolean, signal?: AbortSignal): Promise<void> { return this.send(keyEvent(down, keysym), undefined, signal); }
+  /** QEMU extended key event (§8.2.2): the key position as a QEMU key number, with its real keysym. */
+  qemuKeyEvent(down: boolean, keysym: number, keycode: number, signal?: AbortSignal): Promise<void> {
+    return this.send(qemuExtendedKeyEvent(down, keysym, keycode), undefined, signal);
+  }
   pointerEvent(mask: number, x: number, y: number, signal?: AbortSignal): Promise<void> { return this.send(pointerEvent(mask, x, y), undefined, signal); }
   clientCutText(latin1: Uint8Array, signal?: AbortSignal): Promise<void> { return this.send(clientCutText(latin1), undefined, signal); }
 
@@ -577,10 +627,28 @@ export class RfbConnection {
             this.emit('pointerPos', this.pointerPos_);
           }
           break;
-        case Encoding.QemuLedState: pixel = false; await this.reader.bytes(1); break;
-        case Encoding.QemuPointerMotionChange:
+        case Encoding.QemuLedState: {
+          pixel = false;
+          const state = (await this.reader.bytes(1))[0]!;
+          this.leds_ = { scroll: (state & 1) !== 0, num: (state & 2) !== 0, caps: (state & 4) !== 0 };
+          this.emit('leds', { ...this.leds_ });
+          break;
+        }
+        case Encoding.QemuPointerMotionChange: {
+          pixel = false;
+          // x = 1: the guest's device is absolute (USB tablet); x = 0: relative (PS/2 mouse).
+          const mode: RfbPointerMode = x === 1 ? 'absolute' : 'relative';
+          const changed = mode !== this.pointerMode_;
+          this.pointerMode_ = mode;
+          if (changed) this.emit('pointerMode', { mode });
+          break;
+        }
         case Encoding.QemuExtendedKeyEvent:
           pixel = false;
+          if (!this.qemuExtendedKeys_) {
+            this.qemuExtendedKeys_ = true;
+            this.emit('qemuExtendedKeys', {});
+          }
           break;
         case Encoding.Cursor:
           // Never requested (D5). A server that sends it anyway: skip the shape and its mask.
@@ -598,6 +666,7 @@ export class RfbConnection {
       }
     }
     this.inMessage = false;
+    this.updatesSeen++;
     if (pixels) {
       this.seq_++;
       this.confirmedAt = this.now();

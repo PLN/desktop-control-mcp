@@ -204,6 +204,12 @@ export interface SignalFacet {
    * Used instead of wake() when set.
    */
   readonly wakeKey?: DomCode;
+  /**
+   * A condition of the remote machine that makes input pointless or doubtful right now, as the backend
+   * last read it ("the VM is paused: the picture is frozen and input has no effect"); null when none.
+   * Input results carry it as a warning (§8.2.1).
+   */
+  inputWarning?(): string | null;
 }
 
 /* ---- displays ----------------------------------------------------------------------------- */

@@ -7,6 +7,8 @@ export const ClientMsg = {
   KeyEvent: 4,
   PointerEvent: 5,
   ClientCutText: 6,
+  /** QEMU client message; submessage 0 is the extended key event (§8.2.2). */
+  Qemu: 255,
 } as const;
 
 export const ServerMsg = {
@@ -96,6 +98,22 @@ export function keyEvent(down: boolean, keysym: number): Uint8Array {
   b[0] = ClientMsg.KeyEvent;
   b[1] = down ? 1 : 0;
   new DataView(b.buffer).setUint32(4, keysym >>> 0);
+  return b;
+}
+
+/**
+ * QEMU extended key event: u8 255, u8 0 (submessage), u16 down, u32 keysym, u32 keycode. The keycode is
+ * the QEMU key number (XT set-1 make code, bit 7 for 0xE0 keys); the keysym is always the key's real
+ * keysym, which QEMU uses instead when the VM has an explicit keyboard layout (§8.2.2).
+ */
+export function qemuExtendedKeyEvent(down: boolean, keysym: number, keycode: number): Uint8Array {
+  const b = new Uint8Array(12);
+  const v = new DataView(b.buffer);
+  b[0] = ClientMsg.Qemu;
+  b[1] = 0;
+  v.setUint16(2, down ? 1 : 0);
+  v.setUint32(4, keysym >>> 0);
+  v.setUint32(8, keycode >>> 0);
   return b;
 }
 

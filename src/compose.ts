@@ -5,6 +5,7 @@ import type { Logger } from './api/common.js';
 import type { AccessTransport, RunningTransport, ToolPack } from './api/frontend.js';
 import type { SecretSpec } from './api/backend.js';
 import type { OcrService } from './api/services.js';
+import { proxmoxBackend } from './backends/proxmox/index.js';
 import { vncBackend } from './backends/vnc/index.js';
 import { systemClock } from './core/clock.js';
 import { ConfigError } from './core/errors.js';
@@ -21,6 +22,8 @@ import { clipboardPack } from './frontends/packs/clipboard.js';
 import { corePack } from './frontends/packs/core.js';
 import { guidesPack } from './frontends/packs/guides.js';
 import { keepAwakePack } from './frontends/packs/keep-awake.js';
+import { mediaPack } from './frontends/packs/media.js';
+import { powerPack } from './frontends/packs/power.js';
 import { visionPack } from './frontends/packs/vision.js';
 import { mcpHttp } from './frontends/transports/mcp-http.js';
 import { mcpStdio } from './frontends/transports/mcp-stdio.js';
@@ -30,9 +33,9 @@ export const SERVER_VERSION = '0.1.0';
 /** 7680 x 4320: the largest framebuffer the server accepts unless DCM_MAX_FRAMEBUFFER_PIXELS says otherwise. */
 export const DEFAULT_MAX_FRAMEBUFFER_PIXELS = 33_177_600;
 
-export const builtinBackends: readonly BackendPlugin<any>[] = [vncBackend];
+export const builtinBackends: readonly BackendPlugin<any>[] = [vncBackend, proxmoxBackend];
 export const builtinTransports: readonly AccessTransport<any>[] = [mcpHttp, mcpStdio];
-export const builtinPacks: readonly ToolPack[] = [corePack, visionPack, keepAwakePack, clipboardPack, guidesPack];
+export const builtinPacks: readonly ToolPack[] = [corePack, visionPack, keepAwakePack, clipboardPack, powerPack, mediaPack, guidesPack];
 
 export interface Core {
   readonly log: Logger;

@@ -24,6 +24,8 @@ export interface BackendPlugin<C = unknown> {
   endpoint?(config: C): string;
   /** For desktop_targets and the startup table: 'plain', 'verify', 'pin' or 'insecure' (§8.1.8). */
   transportSecurity?(config: C): TlsSpec['mode'];
+  /** The target's TLS block, for `pin` (§10.3): where the pinned certificate is written. */
+  tlsSpec?(config: C): TlsSpec;
   create(config: C, host: BackendHost): TargetBackend;
   /**
    * For `pin` (§10.3): fetches the server certificate the way this backend meets it, which is a
@@ -32,7 +34,17 @@ export interface BackendPlugin<C = unknown> {
    */
   fetchCertificate?(config: C, signal: AbortSignal): Promise<PeerCertificate>;
 }
-export interface PeerCertificate { pem: string; sha256: string; subject: string; validTo: string }
+export interface PeerCertificate {
+  pem: string;
+  /** SHA-256 fingerprint of the certificate, colon-separated hex as OpenSSL prints it. */
+  sha256: string;
+  /** SHA-256 of the SubjectPublicKeyInfo, hex: what `pin` mode compares. */
+  spkiSha256?: string;
+  subject: string;
+  issuer?: string;
+  validFrom?: string;
+  validTo: string;
+}
 
 /** A facet, or a finer property of one that decides whether a tool can work on a target. */
 export type Capability =
