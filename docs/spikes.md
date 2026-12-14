@@ -39,3 +39,15 @@ node scripts/spike-tightvnc.mjs --host <host> --port 5900 --password-file <file>
 | V14 | Two-modifier combinations arrive as sent with the shifted keysym | yes | `Ctrl+Shift+Escape`, `Alt+Shift+Tab` | **Amended**: `Ctrl+Shift+Escape` opened Task Manager cleanly, but TightVNC 2.8 **dropped `XK_ISO_Left_Tab` (`0xfe20`)** on `Alt+Shift+Tab` (Windows saw only `Alt+Shift` language-switch). Sending `Shift_L + XK_Tab` (`0xff09`) switched windows cleanly. Updated `KEY_TABLE` so `Tab` sends `0xff09` under Shift too. | 2026-12-14 |
 | V15 | Non-ASCII keysyms (`é ß € ж`) arrive regardless of the layout | yes | `desktop_type` `"é ß € ж"` (ENG layout) | **Confirmed**: all four characters (`é`, `ß`, `€`, `ж`) appeared verbatim in Notepad on a Windows `ENG` layout (`KEYEVENTF_UNICODE` fallback). | 2026-12-14 |
 | V16 | Button bits 5 and 6 scroll horizontally | yes | `--check V16 --allow-input` | **Refuted**: button bits 5 and 6 produced no horizontal scroll on TightVNC 2.8. `tightvnc` flavor stays `scrollAxes: "vertical"`. | 2026-12-14 |
+
+## Phase 2: Proxmox VE and QEMU
+
+| ID | Assumption | Result | Date |
+|---|---|---|---|
+| V8 | `undici` `WebSocket` accepts `{ protocols, headers, dispatcher }` for `PVEAPIToken` upgrade over SPKI-pinned TLS | **Confirmed** locally on Node v24.22.1 with `undici 8.14.1`: `new WebSocket(url, { protocols: ['binary'], headers: { Authorization }, dispatcher })` delivered `Authorization` and `Sec-WebSocket-Protocol: binary` through a pinned `Agent` (`allowPartialTrustChain: true` + SPKI SHA-256 `checkServerIdentity`) and received binary RFB frames. | 2026-12-14 |
+| V9 | `vncproxy` `generate-password=1` vs VeNCrypt `Plain` on PVE | *Pending live PVE target* (both paths implemented and covered by mock PVE suite). | |
+| V10 | QEMU −258 extended keys & −257 relative mode (`0x7FFF + d`, buttons at `(0x7FFF, 0x7FFF)`) | *Pending live PVE target* (covered by mock PVE + mock RFB QEMU mode). | |
+| V11 | Cursor visibility per QEMU display adapter | *Pending live PVE target*. | |
+| V17 | `status/current` `qmpstatus` and `lock` mapping | *Pending live PVE target* (covered by mock PVE suite). | |
+| V18 | `keycodemapdb` `qnum` values (`F15` `0x5F`, `PrintScreen` `0xB7`, `Pause` `0xC6`) | *Pending live PVE target* (pinned in unit tests and generated from `keycodemapdb`). | |
+| V19 | QEMU refresh latency after idle and −308 per full answer | *Pending live PVE target* (covered by mock RFB suite). | |
