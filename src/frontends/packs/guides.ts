@@ -102,7 +102,7 @@ const GUIDES: readonly Guide[] = [
       'Firmware menus have no pointer: use arrow keys, Enter and Esc.',
       'The screen size changes between firmware and the operating system: take a new screenshot after each change.',
       'On a Proxmox VM, keys reach the firmware as scancodes of a physical keyboard; Esc during the first seconds opens the boot menu of both SeaBIOS and OVMF.',
-      'Pointer mode can change during boot (firmware and installers often use a relative mouse): moves to a point then fail with a hint, while clicks without x, y and dx, dy moves still work.',
+      'Pointer mode can change during boot (firmware and installers often use a relative mouse). A relative pointer is moved to a point by watching the cursor: each move and click then takes a second or two, desktop_pointer_locate finds a lost cursor, and where no cursor is drawn (most firmware menus) use the keyboard.',
     ].join('\n'),
   },
   {

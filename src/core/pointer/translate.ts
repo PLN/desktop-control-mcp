@@ -6,10 +6,11 @@ import type { CaptureRequest, PointerFacet, RawFrame, RelativeHints } from '../.
 import type { Delta, Point, Rect, Size } from '../../api/geometry.js';
 import { abortedError, err } from '../errors.js';
 import type { PointerConfig } from '../registry.js';
-import { analyseJog, inwardDiagonal, type JogEvidence, type ShapeClass } from './cursor-detect.js';
+import { notSent } from '../keys/service.js';
+import { analyseJog, confirmArrival, inwardDiagonal, type ArrivalCandidate, type JogContext, type JogEvidence, type JogFrames, type ShapeClass } from './cursor-detect.js';
 import { clampToRect, clampToViewport, innerMargin } from './margin.js';
 import { planReports, profileSpec, type Profile } from './steps.js';
-import { GAIN_PROVEN, GainBook, type GainProfile, type PointerTrackState } from './track.js';
+import { GAIN_MAX, GAIN_MIN, GAIN_PROVEN, GainBook, type GainProfile, type PointerTrackState } from './track.js';
 
 /** Legs longer than this on either axis use the cruise profile; shorter ones the fine profile. */
 export const CRUISE_ABOVE_PX = 48;
@@ -37,6 +38,9 @@ export const JIGGLE_COUNTS = 4;
 export const MIN_VERIFIED_MOVE_PX = 8;
 /** At most this many jogs per fix, retries included. */
 const MAX_JOGS_PER_FIX = 8;
+/** A reported position is accepted once two polls this many settle periods apart agree; at most this many polls. */
+const REPORT_POLLS = 6;
+const REPORT_POLL_MIN_MS = 10;
 
 export interface Fix {
   /** Hotspot, source pixels. An arrival fix may lie outside the viewport. */
@@ -53,8 +57,11 @@ export type JogResult = { kind: 'fix'; fix: Fix } | { kind: 'none'; reason: stri
 export interface JogOptions {
   /** How far the rest position may be from `expected`. */
   searchRadius?: number;
-  /** A slam pinned the hotspot here (§5.5). */
-  restHint?: Point;
+  /**
+   * Far-end-only evidence needs a second jog of another length (default: when `expected` is null).
+   * Recovery sets it: a slam does not prove where the cursor stopped (§5.5).
+   */
+  corroborate?: boolean;
   /** Jog direction instead of the inward diagonal. */
   diagonal?: Delta;
   /** Do not repeat with the direction reversed (a slam leaves nothing outward to try). */
@@ -63,7 +70,8 @@ export interface JogOptions {
 
 export type TraceEvent =
   | { kind: 'aim'; at: Point }
-  | { kind: 'jog'; from: Point | null; counts: Delta; farEnd: Point | null }
+  /** confirm: the second jog of a two-jog arrival, from the same rest position. */
+  | { kind: 'jog'; from: Point | null; counts: Delta; farEnd: Point | null; confirm?: boolean }
   | { kind: 'evidence'; evidence: JogEvidence['kind'] }
   | { kind: 'stale-frame' }
   | { kind: 'leg'; profile: Profile | 'blended'; counts: Delta };
@@ -74,7 +82,10 @@ export interface EngineHost {
   readonly config: PointerConfig;
   readonly track: PointerTrackState;
   facet(): PointerFacet;
+  /** The viewport; throws FRAME_UNKNOWN before the first frame. */
   viewport(): Size;
+  /** The viewport, or null before the first frame. */
+  size(): Size | null;
   capture(req: CaptureRequest, signal: AbortSignal): Promise<RawFrame>;
   fidelity(): 'lossless' | 'lossy';
   settleMs(): number;
@@ -101,6 +112,23 @@ export interface TranslateResult {
 
 const dist = (p: Point, q: Point) => Math.hypot(p.x - q.x, p.y - q.y);
 
+/** A stage of recovery ran out of its time budget (RelativeEngine.within). Never leaves the engine. */
+class BudgetExceeded extends Error {
+  constructor() { super('the stage ran out of its time budget'); }
+}
+
+export interface TranslateOptions {
+  /**
+   * A press follows: a position taken from the track (not observed in this call) only plans the first
+   * leg, and is confirmed by a jog when it is already within tolerance (§5.4, D14).
+   */
+  observe?: boolean;
+  /** Called between legs and fixes; throws when the frame the target was taken from is gone. */
+  check?: () => void;
+}
+
+interface JogShot { ev: JogEvidence; frames: JogFrames; ctx: JogContext; sent: Delta; fine: { x: number; y: number; samples: number } }
+
 export class RelativeEngine {
   /** Reports written so far, over the engine's life: a failure after one went out is never "not sent". */
   reportsSent = 0;
@@ -118,6 +146,8 @@ export class RelativeEngine {
   private commandSeq = 0;
   /** The fix behind the tracked position, while the track still holds it. */
   private last: { fix: Fix; at: number } | null = null;
+  /** Clock time at which the current recovery stage's budget ends (within()). */
+  private deadline = Infinity;
 
   constructor(readonly h: EngineHost) {}
 
@@ -139,6 +169,66 @@ export class RelativeEngine {
     }
   }
 
+  /**
+   * A resize, reconnect or pointer mode switch: the jog's own gains are demoted to one sample like the
+   * track's (so a changed gain is learnt again), and nothing from the old picture or connection is kept.
+   */
+  invalidate(): void {
+    this.jogGains.clampSamples();
+    this.last = null;
+    this.commandSeq = 0;
+    this.lastExtent = 0;
+  }
+
+  /**
+   * An explicit calibration: every gain is measured afresh. The old values stay as planning estimates
+   * until the first new sample replaces them; their sample counts and spread start from nothing.
+   */
+  restartGains(): void {
+    for (const p of ['fine', 'cruise'] as const) this.h.track.gains.restart(p);
+    this.jogGains.restart('fine');
+  }
+
+  /** The tracked position is no longer known: relative reports went out (or may have). */
+  private forget(): void {
+    this.last = null;
+    this.h.track.set(null, 'unknown', this.h.clock.now(), this.h.generation(), this.h.epoch(), null);
+  }
+
+  /**
+   * Runs fn with a time budget on the engine's clock (a recovery stage, §5.5): sends, sleeps and capture
+   * retries stop once it is spent, and the call's signal is aborted after it on a real clock too.
+   * Returns null when the budget ran out.
+   */
+  async within<T>(ms: number, signal: AbortSignal, fn: (signal: AbortSignal) => Promise<T>): Promise<{ value: T } | null> {
+    const prev = this.deadline;
+    this.deadline = Math.min(prev, this.h.clock.now() + ms);
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(new BudgetExceeded()), ms);
+    timer.unref?.();
+    try {
+      return { value: await fn(AbortSignal.any([signal, ctl.signal])) };
+    } catch (e) {
+      if (signal.aborted) throw e;
+      if (e instanceof BudgetExceeded || ctl.signal.aborted || this.h.clock.now() >= this.deadline) return null;
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      this.deadline = prev;
+    }
+  }
+
+  /** A sleep that ends the current budget instead of overrunning it. */
+  private async pause(ms: number, signal: AbortSignal): Promise<void> {
+    const left = this.deadline - this.h.clock.now();
+    if (left <= 0) throw new BudgetExceeded();
+    if (ms > left) {
+      await this.h.clock.sleep(left, signal);
+      throw new BudgetExceeded();
+    }
+    await this.h.clock.sleep(ms, signal);
+  }
+
   /* ---- sending ---------------------------------------------------------------------------- */
 
   /**
@@ -151,7 +241,6 @@ export class RelativeEngine {
     const spec = profileSpec(hints, profile);
     const { reports } = planReports(by, spec.length, hints.maxDelta, rest);
     if (!reports.length) return { dx: 0, dy: 0 };
-    this.commandSeq = f.reportedPosition?.()?.seq ?? this.commandSeq;
     this.h.trace?.({ kind: 'leg', profile, counts: by });
     const clock = this.h.clock;
     // The deadline carries over from the previous send: two legs back to back must not look faster
@@ -159,12 +248,26 @@ export class RelativeEngine {
     let next = Math.max(clock.now(), this.lastReportAt + spec.intervalMs);
     let sx = 0;
     let sy = 0;
+    let maybe = false;
     try {
       for (const r of reports) {
         const wait = next - clock.now();
-        if (wait > 0) await clock.sleep(wait, signal);
+        if (wait > 0) await this.pause(wait, signal);
         if (signal.aborted) throw abortedError(signal, 'the pointer move was cancelled', { target: this.h.target });
-        await f.moveRelative!(r, signal);
+        if (clock.now() >= this.deadline) throw new BudgetExceeded();
+        // A reported position counts as the result of this move only when it is newer than the last
+        // report written: sampled right before each write, it ends as the value before the final one.
+        this.commandSeq = f.reportedPosition?.()?.seq ?? this.commandSeq;
+        try {
+          await f.moveRelative!(r, signal);
+        } catch (e) {
+          if (!notSent(e)) {
+            // The report may have arrived: it counts as sent.
+            maybe = true;
+            this.reportsSent++;
+          }
+          throw e;
+        }
         this.lastReportAt = clock.now();
         this.reportsSent++;
         sx += r.dx;
@@ -172,7 +275,11 @@ export class RelativeEngine {
         next += spec.intervalMs;
       }
     } finally {
-      if (sx !== 0 || sy !== 0) this.h.noteInput();
+      if (sx !== 0 || sy !== 0 || maybe) {
+        this.h.noteInput();
+        // Whatever comes next, the old position is gone: a cancelled leg never leaves a verified track.
+        this.forget();
+      }
     }
     return { dx: sx, dy: sy };
   }
@@ -181,7 +288,7 @@ export class RelativeEngine {
   async look(signal: AbortSignal): Promise<RawFrame> {
     let frame: RawFrame | null = null;
     for (let i = 0; i < 3; i++) {
-      await this.h.clock.sleep(this.h.settleMs(), signal);
+      await this.pause(this.h.settleMs(), signal);
       frame = await this.h.capture({ maxAgeMs: 0 }, signal);
       if (frame.freshness === 'refreshed') return frame;
       this.h.trace?.({ kind: 'stale-frame' });
@@ -258,7 +365,9 @@ export class RelativeEngine {
   /**
    * Jog a known amount, look, jog back (§5.3). Repeats as the evidence table says: once after a
    * disturbance, twice after an animation and then on the other inward diagonal, once reversed after
-   * nothing. A position the remote side reports (newer than the last command) needs no jog.
+   * nothing or after the cursor left the picture. Far-end-only evidence without a gain (or with
+   * opts.corroborate) is confirmed by a second jog of another length. A position the remote side
+   * reports (newer than the last command, and settled) needs no jog.
    */
   async jogFix(expected: Point | null, opts: JogOptions, signal: AbortSignal): Promise<JogResult> {
     this.requireNotHeld('a jog to find the cursor');
@@ -267,59 +376,50 @@ export class RelativeEngine {
     if (vis === 'shape-only') throw notDrawn(this.h.target);
     const size = this.h.viewport();
     if (vis === 'position-reported' && facet.reportedPosition) {
-      await this.h.clock.sleep(this.h.settleMs(), signal);
-      const r = facet.reportedPosition();
-      if (r && r.seq > this.commandSeq) {
-        return { kind: 'fix', fix: { position: { ...r.at }, uncertaintyPx: 0, evidence: 'reported', shape: 'reported', hotspotUncertaintyPx: 0, extrapolationPx: 0 } };
-      }
+      const fix = await this.reported(facet, signal);
+      if (fix) return { kind: 'fix', fix };
     }
     let n = opts.diagonal ?? inwardDiagonal(expected, size);
     let counts = this.jogCounts();
     const radius = opts.searchRadius ?? 48;
+    const corroborate = opts.corroborate ?? expected === null;
     let disturbed = 0;
     let animation = 0;
     let stale = 0;
+    let confirms = 0;
     let reversed = false;
     let otherDiagonal = false;
+    let sawLeaving = false;
     for (let attempt = 0; attempt < MAX_JOGS_PER_FIX; attempt++) {
-      const jog = { dx: n.dx * counts.cx, dy: n.dy * counts.cy };
-      const own = this.jogGains.get('fine');
-      const fine = own.samples >= 2 ? own : this.gain('fine');
-      const travel = fine.samples > 0 ? { dx: jog.dx * fine.x, dy: jog.dy * fine.y } : null;
-      this.h.trace?.({ kind: 'jog', from: expected, counts: jog, farEnd: expected && travel ? { x: expected.x + travel.dx, y: expected.y + travel.dy } : null });
-      const a = await this.look(signal);
-      const sent = await this.send(jog, 'fine', signal);
-      const b = await this.look(signal);
-      await this.send({ dx: -sent.dx, dy: -sent.dy }, 'fine', signal);
-      const c = await this.look(signal);
-      const sentTravel = travel ? { dx: sent.dx * fine.x, dy: sent.dy * fine.y } : null;
-      const ev = analyseJog({ a, b, c }, {
-        jog: sent, expectedTravel: sentTravel, expected, searchRadius: radius, fidelity: this.h.fidelity(),
-        ...(this.h.config.hotspot ? { hotspot: this.h.config.hotspot } : {}),
-        fineSamples: fine.samples, fineSpread: fine.spread,
-        ...(opts.restHint ? { restHint: opts.restHint } : {}),
-        ...(expected && sentTravel ? { window: windowAround(expected, sentTravel, radius + 64) } : {}),
-      });
-      this.h.trace?.({ kind: 'evidence', evidence: ev.kind });
+      const shot = await this.jogOnce(n, counts, expected, radius, corroborate, signal);
+      const ev = shot.ev;
       switch (ev.kind) {
         case 'paired':
-          this.lastExtent = Math.max(ev.box.width, ev.box.height);
-          this.sampleJog(sent, ev.travel, ev.rest);
-          return { kind: 'fix', fix: { position: ev.rest, uncertaintyPx: ev.hotspot.uncertaintyPx, evidence: 'paired', shape: ev.hotspot.shape, hotspotUncertaintyPx: ev.hotspot.uncertaintyPx, extrapolationPx: 0 } };
+          return { kind: 'fix', fix: this.pairedFix(ev, shot.sent) };
         case 'arrival':
           this.lastExtent = Math.max(ev.box.width, ev.box.height);
-          if (ev.travel && ev.hotspot.shape !== 'unknown') this.sampleJog(sent, ev.travel, ev.rest);
+          if (ev.travel && ev.hotspot.shape !== 'unknown') this.sampleJog(shot.sent, ev.travel, ev.rest);
           return {
             kind: 'fix',
             fix: { position: ev.rest, uncertaintyPx: ev.hotspot.uncertaintyPx + ev.extrapolationPx, evidence: 'arrival', shape: ev.hotspot.shape, hotspotUncertaintyPx: ev.hotspot.uncertaintyPx, extrapolationPx: ev.extrapolationPx },
           };
+        case 'arrivals': {
+          if (confirms++ >= 2) break;
+          const r = await this.confirmArrivals(shot, ev.list, expected, radius, signal);
+          if (r === 'disturbed') {
+            if (disturbed++ < 1) continue;
+            return { kind: 'none', reason: 'the cursor was moved by something else during the jog' };
+          }
+          if (r) return { kind: 'fix', fix: r };
+          break;
+        }
         case 'disturbed':
           if (disturbed++ < 1) continue;
           return { kind: 'none', reason: 'the cursor was moved by something else during the jog' };
         case 'animation':
           if (animation < 2) {
             animation++;
-            await this.h.clock.sleep(2 * this.h.settleMs(), signal);
+            await this.pause(2 * this.h.settleMs(), signal);
             continue;
           }
           if (!otherDiagonal) {
@@ -333,7 +433,9 @@ export class RelativeEngine {
           if (stale++ < 1) continue;
           return { kind: 'none', reason: 'no refreshed frame showed the jog' };
         case 'left-viewport':
-          return { kind: 'left-viewport' };
+          // The cursor is near the edge the jog points to: the reversed jog points inward (§5.3).
+          sawLeaving = true;
+          break;
         case 'merged':
           if (!counts.measured && counts.cx < JOG_MAX_COUNTS) {
             counts = { cx: Math.min(JOG_MAX_COUNTS, counts.cx * 2), cy: Math.min(JOG_MAX_COUNTS, counts.cy * 2), measured: false };
@@ -348,9 +450,110 @@ export class RelativeEngine {
         n = { dx: -n.dx, dy: -n.dy };
         continue;
       }
-      return { kind: 'none', reason: 'nothing moved with the jog' };
+      return sawLeaving ? { kind: 'left-viewport' } : { kind: 'none', reason: 'nothing moved with the jog' };
     }
-    return { kind: 'none', reason: 'too many jogs without a clear picture' };
+    return sawLeaving ? { kind: 'left-viewport' } : { kind: 'none', reason: 'too many jogs without a clear picture' };
+  }
+
+  /**
+   * A position the remote side reported after the last command, once it has settled: two polls a settle
+   * period apart with the same sequence number. Delayed reports of earlier steps are thereby waited out.
+   */
+  private async reported(facet: PointerFacet, signal: AbortSignal): Promise<Fix | null> {
+    const every = Math.max(REPORT_POLL_MIN_MS, this.h.settleMs());
+    let last: { at: Point; seq: number } | null = null;
+    for (let i = 0; i < REPORT_POLLS; i++) {
+      await this.pause(every, signal);
+      const r = facet.reportedPosition?.();
+      if (!r || r.seq <= this.commandSeq) continue;
+      if (last && last.seq === r.seq) {
+        return { position: { ...r.at }, uncertaintyPx: 0, evidence: 'reported', shape: 'reported', hotspotUncertaintyPx: 0, extrapolationPx: 0 };
+      }
+      last = { at: { ...r.at }, seq: r.seq };
+    }
+    return null;
+  }
+
+  /** One jog: look (A), jog, look (B), jog back, look (C), and the analysis of the three. */
+  private async jogOnce(n: Delta, counts: { cx: number; cy: number }, expected: Point | null, radius: number, corroborate: boolean, signal: AbortSignal): Promise<JogShot> {
+    const jog = { dx: n.dx * counts.cx, dy: n.dy * counts.cy };
+    const own = this.jogGains.get('fine');
+    const fine = own.samples >= 2 ? own : this.gain('fine');
+    const travel = fine.samples > 0 ? { dx: jog.dx * fine.x, dy: jog.dy * fine.y } : null;
+    this.h.trace?.({ kind: 'jog', from: expected, counts: jog, farEnd: expected && travel ? { x: expected.x + travel.dx, y: expected.y + travel.dy } : null });
+    const a = await this.look(signal);
+    const sent = await this.send(jog, 'fine', signal);
+    const b = await this.look(signal);
+    await this.send({ dx: -sent.dx, dy: -sent.dy }, 'fine', signal);
+    const c = await this.look(signal);
+    const sentTravel = travel ? { dx: sent.dx * fine.x, dy: sent.dy * fine.y } : null;
+    const ctx: JogContext = {
+      jog: sent, expectedTravel: sentTravel, expected, searchRadius: radius, fidelity: this.h.fidelity(),
+      ...(this.h.config.hotspot ? { hotspot: this.h.config.hotspot } : {}),
+      fineSamples: fine.samples, fineSpread: fine.spread,
+      ...(corroborate ? { corroborate: true } : {}),
+      ...(expected && sentTravel ? { window: windowAround(expected, sentTravel, radius + 64) } : {}),
+    };
+    const frames = { a, b, c };
+    const ev = analyseJog(frames, ctx);
+    this.h.trace?.({ kind: 'evidence', evidence: ev.kind });
+    return { ev, frames, ctx, sent, fine };
+  }
+
+  private pairedFix(ev: Extract<JogEvidence, { kind: 'paired' }>, sent: Delta): Fix {
+    this.lastExtent = Math.max(ev.box.width, ev.box.height);
+    this.sampleJog(sent, ev.travel, ev.rest);
+    return { position: ev.rest, uncertaintyPx: ev.hotspot.uncertaintyPx, evidence: 'paired', shape: ev.hotspot.shape, hotspotUncertaintyPx: ev.hotspot.uncertaintyPx, extrapolationPx: 0 };
+  }
+
+  /**
+   * Far ends only (§5.3): a second jog from the same rest, of another length in the same direction. The
+   * two far ends measure the travel per count, and the rest position is extrapolated from them: no gain,
+   * corner or other assumption is needed, and a thing that does not move with the jog (a blinking caret)
+   * cannot pass. The rest must still be explained (the departure hidden by a hover highlight or cut by
+   * the viewport edge) and unchanged in C. Takes no gain sample.
+   */
+  private async confirmArrivals(first: JogShot, list: ArrivalCandidate[], expected: Point | null, radius: number, signal: AbortSignal): Promise<Fix | 'disturbed' | null> {
+    const j1 = first.sent;
+    const len1 = Math.max(Math.abs(j1.dx), Math.abs(j1.dy));
+    if (len1 === 0) return null;
+    const factor = 2 * len1 <= JOG_MAX_COUNTS ? 2 : 0.5;
+    const want = { dx: Math.round(j1.dx * factor), dy: Math.round(j1.dy * factor) };
+    this.h.trace?.({ kind: 'jog', from: expected, counts: want, farEnd: null, confirm: true });
+    // C of the first jog shows the cursor back at rest: it is A of the second.
+    const a = first.frames.c;
+    const sent = await this.send(want, 'fine', signal);
+    const b = await this.look(signal);
+    await this.send({ dx: -sent.dx, dy: -sent.dy }, 'fine', signal);
+    const c = await this.look(signal);
+    const ctx: JogContext = { ...first.ctx, jog: sent, expectedTravel: null, fineSamples: 0 };
+    delete ctx.window;
+    const ev = analyseJog({ a, b, c }, ctx);
+    this.h.trace?.({ kind: 'evidence', evidence: ev.kind });
+    if (ev.kind === 'paired') return this.pairedFix(ev, sent);
+    if (ev.kind === 'disturbed') return 'disturbed';
+    if (ev.kind !== 'arrivals') return null;
+    const matches: { rest: Point; h1: ArrivalCandidate; travel: Delta }[] = [];
+    for (const h1 of list) {
+      for (const h2 of ev.list) {
+        if (h1.hotspot.shape !== h2.hotspot.shape || Math.abs(h1.box.width - h2.box.width) > 2 || Math.abs(h1.box.height - h2.box.height) > 2) continue;
+        const m = twoJogRest(h1.hotspot.at, j1, h2.hotspot.at, sent);
+        if (!m) continue;
+        if (expected && dist(m.rest, expected) > radius) continue;
+        matches.push({ ...m, h1 });
+      }
+    }
+    if (matches.length !== 1) return null;
+    const { rest, h1, travel } = matches[0]!;
+    const why = confirmArrival(first.frames, first.ctx, h1.box, travel);
+    if (why === 'disturbed') return 'disturbed';
+    if (!why) return null;
+    this.lastExtent = Math.max(h1.box.width, h1.box.height);
+    // The resting shape is unseen under a hover highlight: its hotspot rule cannot be the far end's.
+    const hs = why === 'hover' && !this.h.config.hotspot ? { shape: 'unknown' as const, uncertaintyPx: 6 } : { shape: h1.hotspot.shape, uncertaintyPx: h1.hotspot.uncertaintyPx };
+    const extrapolationPx = Math.max(2, round1(0.05 * Math.hypot(travel.dx, travel.dy)));
+    const at = { x: Math.round(rest.x), y: Math.round(rest.y) };
+    return { position: at, uncertaintyPx: hs.uncertaintyPx + extrapolationPx, evidence: 'arrival', shape: hs.shape, hotspotUncertaintyPx: hs.uncertaintyPx, extrapolationPx };
   }
 
   /* ---- legs ------------------------------------------------------------------------------- */
@@ -398,20 +601,23 @@ export class RelativeEngine {
     this.h.track.set(pos, 'estimated', this.h.clock.now(), this.h.generation(), this.h.epoch(), uncertaintyPx);
   }
 
-  /** A fresh verified position: the tracked one, a jog fix near it, or bounded recovery. */
-  async currentFix(signal: AbortSignal): Promise<{ fix: Fix; recovered: boolean }> {
+  /**
+   * A fresh verified position: the tracked one, a jog fix near it, or bounded recovery. `cached`: the
+   * position was taken from the track, not observed in this call.
+   */
+  async currentFix(signal: AbortSignal): Promise<{ fix: Fix; recovered: boolean; cached: boolean }> {
     const fresh = this.freshFix();
-    if (fresh) return { fix: fresh, recovered: false };
+    if (fresh) return { fix: fresh, recovered: false, cached: true };
     const t = this.h.track.get();
     const known = t.pos && t.generation === this.h.generation() && t.epoch === this.h.epoch() ? t.pos : null;
     const r = await this.jogFix(known, { searchRadius: Math.max(64, 2 * (t.uncertaintyPx ?? 0)) }, signal);
     if (r.kind === 'fix') {
       this.setVerified(r.fix);
-      return { fix: r.fix, recovered: false };
+      return { fix: r.fix, recovered: false, cached: false };
     }
     const fix = await this.h.locate(signal);
     this.setVerified(fix);
-    return { fix, recovered: true };
+    return { fix, recovered: true, cached: false };
   }
 
   /** The target clamped as §5.4 and §5.6 say. */
@@ -426,13 +632,15 @@ export class RelativeEngine {
   /**
    * translateTo (§5.4): every leg aims at the target itself; a fix after each. 'hotspot': the cursor
    * got there but its shape leaves the hotspot more uncertain than the tolerance. 'residual': it did
-   * not get there within five iterations.
+   * not get there within five iterations, or the extrapolation of an arrival fix leaves it uncertain.
    */
-  async translateTo(target: Point, purpose: 'user' | 'automated', tolerance: number, signal: AbortSignal): Promise<TranslateResult> {
+  async translateTo(target: Point, purpose: 'user' | 'automated', tolerance: number, signal: AbortSignal, opts: TranslateOptions = {}): Promise<TranslateResult> {
     this.requireNotHeld('a verified move');
+    const check = opts.check ?? (() => {});
     const T = this.clampTarget(target, purpose);
     this.h.trace?.({ kind: 'aim', at: T });
-    let { fix, recovered } = await this.currentFix(signal);
+    let { fix, recovered, cached } = await this.currentFix(signal);
+    check();
     let iterations = 0;
     const done = (status: TranslateResult['status']): TranslateResult => {
       const residualPx = dist(fix.position, T);
@@ -441,11 +649,27 @@ export class RelativeEngine {
     const judge = (): TranslateResult | null => {
       const d = dist(fix.position, T);
       if (d + fix.uncertaintyPx <= tolerance) return done('ok');
-      if (fix.uncertaintyPx > tolerance && d <= tolerance) return done('hotspot');
+      if (fix.hotspotUncertaintyPx > tolerance && d <= tolerance) return done('hotspot');
       return null;
     };
     const first = judge();
-    if (first) return first;
+    if (first) {
+      if (!opts.observe || !cached) return first;
+      // A press follows and the position is only remembered: a person may have moved the mouse since.
+      const r = await this.jogFix(fix.position, { searchRadius: Math.max(16, 2 * fix.uncertaintyPx) }, signal);
+      check();
+      if (r.kind === 'fix') {
+        fix = r.fix;
+      } else {
+        fix = await this.h.locate(signal);
+        recovered = true;
+        check();
+      }
+      this.setVerified(fix);
+      cached = false;
+      const again = judge();
+      if (again) return again;
+    }
     while (iterations < MAX_ITERATIONS) {
       iterations++;
       const from = fix;
@@ -453,14 +677,17 @@ export class RelativeEngine {
       const cruise = this.gain('cruise');
       const proven = cruise.samples >= GAIN_PROVEN;
       const sent = await this.leg(r, { k: proven ? 1 : UNPROVEN_CRUISE_K, blend: proven }, signal);
+      check();
       const len = Math.hypot(r.dx, r.dy);
       const radius = sent.profile === 'fine'
         ? 16 + len * (this.gain('fine').samples > 0 ? Math.max(0.2, this.gain('fine').spread) : 1.5)
         : proven ? 24 + len * Math.max(0.1, cruise.spread) : 48 + len;
       this.setEstimated(T, radius);
       const res = await this.jogFix(T, { searchRadius: radius }, signal);
+      check();
       if (res.kind !== 'fix') {
         fix = await this.h.locate(signal);
+        check();
         recovered = true;
         this.setVerified(fix);
         continue;
@@ -521,19 +748,26 @@ export class RelativeEngine {
 
   /**
    * An automated there-and-back with zero net travel (§5.6): toward the viewport centre when the
-   * position is known, at most JIGGLE_COUNTS counts.
+   * position and the viewport are known, at most JIGGLE_COUNTS counts. Refused while a button is held
+   * (a there-and-back with a button down is a drag). The track is kept only when both halves went out.
    */
   async jiggle(signal: AbortSignal): Promise<string> {
+    this.requireNotHeld('an automated pointer movement');
     const t = this.h.track.get();
-    const size = this.h.viewport();
+    const last = this.last;
+    const size = this.h.size();
     let d = { dx: JIGGLE_COUNTS, dy: 0 };
-    if (t.pos && t.generation === this.h.generation() && t.epoch === this.h.epoch()) {
+    if (size && t.pos && t.generation === this.h.generation() && t.epoch === this.h.epoch()) {
       const cx = size.width / 2 - t.pos.x;
       const cy = size.height / 2 - t.pos.y;
       d = Math.abs(cx) >= Math.abs(cy) ? { dx: Math.sign(cx || 1) * JIGGLE_COUNTS, dy: 0 } : { dx: 0, dy: Math.sign(cy) * JIGGLE_COUNTS };
     }
     const out = await this.send(d, 'fine', signal);
-    await this.send({ dx: -out.dx, dy: -out.dy }, 'fine', signal);
+    const back = await this.send({ dx: -out.dx, dy: -out.dy }, 'fine', signal);
+    if (back.dx === -out.dx && back.dy === -out.dy) {
+      this.h.track.set(t.pos, t.confidence, t.at, t.generation, t.epoch, t.uncertaintyPx);
+      this.last = last;
+    }
     return `relative there-and-back of ${JIGGLE_COUNTS} counts`;
   }
 }
@@ -556,6 +790,32 @@ function implausibleTravel(counts: Delta, from: Point, to: Point): boolean {
     g.push(Math.abs(px) / Math.abs(c));
   }
   return g.length === 2 && Math.max(...g) > 3 * Math.max(0.05, Math.min(...g));
+}
+
+/**
+ * The rest position from two far ends of jogs j1 and j2 in the same direction: per axis, the travel per
+ * count is (h2 - h1) / (j2 - j1), and the rest is h1 minus j1 of it. null when the far ends did not move
+ * with the jog (a gain outside the bounds, against the counts, or axes more than three apart).
+ */
+function twoJogRest(h1: Point, j1: Delta, h2: Point, j2: Delta): { rest: Point; travel: Delta } | null {
+  const gains: number[] = [];
+  const rest = { x: h1.x, y: h1.y };
+  const travel = { dx: 0, dy: 0 };
+  for (const axis of ['x', 'y'] as const) {
+    const c1 = axis === 'x' ? j1.dx : j1.dy;
+    const c2 = axis === 'x' ? j2.dx : j2.dy;
+    const p1 = axis === 'x' ? h1.x : h1.y;
+    const p2 = axis === 'x' ? h2.x : h2.y;
+    if (c1 === 0 && c2 === 0) continue;
+    if (Math.abs(c2 - c1) < FINE_SAMPLE_MIN) return null;
+    const g = (p2 - p1) / (c2 - c1);
+    if (!(g >= GAIN_MIN && g <= GAIN_MAX)) return null;
+    gains.push(g);
+    if (axis === 'x') { rest.x = p1 - c1 * g; travel.dx = c1 * g; } else { rest.y = p1 - c1 * g; travel.dy = c1 * g; }
+  }
+  if (!gains.length || Math.hypot(h2.x - h1.x, h2.y - h1.y) < FINE_SAMPLE_MIN) return null;
+  if (gains.length === 2 && Math.max(...gains) > 3 * Math.min(...gains)) return null;
+  return { rest, travel };
 }
 
 /** The rectangle around a rest position and the jog's far end, with a margin. */

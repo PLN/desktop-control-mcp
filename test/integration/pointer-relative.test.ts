@@ -5,10 +5,12 @@ import { test } from 'node:test';
 import type { Point, Rect } from '../../src/api/geometry.js';
 import type { MoveOutcome } from '../../src/api/services.js';
 import { ControlError } from '../../src/api/errors.js';
-import { analyseJog } from '../../src/core/pointer/cursor-detect.js';
+import { changedMask } from '../../src/core/frames/components.js';
+import { analyseJog, DIFF_LOSSY } from '../../src/core/pointer/cursor-detect.js';
 import { innerMargin } from '../../src/core/pointer/margin.js';
 import type { TraceEvent } from '../../src/core/pointer/translate.js';
 import { buildCore } from '../../src/compose.js';
+import { err } from '../../src/core/errors.js';
 import { errorOf, ok, tempFile } from '../support/harness.js';
 import { MockPve } from '../support/mock-pve.js';
 import { MockRfbServer } from '../support/mock-rfb-server.js';
@@ -44,6 +46,9 @@ function randomPoint(rand: () => number, r: Rect): Point {
 const motionWhileDown = (h: SimHarness) => h.sim.events.filter((e) => e.mask !== 0 && (e.kind === 'rel' || e.kind === 'capture'));
 const buttonEvents = (h: SimHarness) => h.sim.events.filter((e) => e.kind === 'button');
 
+/** Noise amplitude of the lossy variant: two pictures of a still screen differ by more than DIFF_LOSSY in places. */
+const LOSSY_NOISE = 14;
+
 /** A screen with things that change on their own: a blinking caret and a clock, away from the targets' edges. */
 const BUSY = { caret: { at: { x: 900, y: 40 }, periodMs: 530 }, clock: { at: { x: 1200, y: 690 } } };
 
@@ -58,7 +63,7 @@ test('moveTo with an arrow or I-beam ends verified within tolerancePx on every p
   }
   // A white-filled arrow on a plain white page; lossy frames; a frame latency the settle time covers.
   variants.push({ name: 'white page', o: { accel: PRESETS['smooth-default'], desktop: [255, 255, 255] } });
-  variants.push({ name: 'lossy', o: { accel: PRESETS['smooth-high'], lossy: 6, ...BUSY } });
+  variants.push({ name: 'lossy', o: { accel: PRESETS['smooth-high'], lossy: LOSSY_NOISE, ...BUSY } });
   variants.push({ name: 'latency', o: { accel: PRESETS['two-threshold'], shape: 'ibeam', frameLatencyMs: 40, latencyHintMs: 60 } });
   for (const v of variants) {
     for (const seed of SEEDS) {
@@ -80,6 +85,12 @@ test('moveTo with an arrow or I-beam ends verified within tolerancePx on every p
       }
     }
   }
+  // The lossy variant's noise does reach the lossy threshold: two pictures of a still screen differ.
+  const still = new SimDesktop({ lossy: LOSSY_NOISE, monitors: [{ x: 0, y: 0, width: 400, height: 300 }] });
+  await still.connect();
+  const [p1, p2] = [await still.facets.screen!.capture({ maxAgeMs: 0 }, sig()), await still.facets.screen!.capture({ maxAgeMs: 0 }, sig())];
+  assert.ok(changedMask(p1, p2, { x: 0, y: 0, width: 400, height: 300 }, DIFF_LOSSY).some((v) => v === 1));
+
   iterations.sort((a, b) => a - b);
   const median = iterations[Math.floor(iterations.length / 2)]!;
   assert.ok(median <= 2, `median iterations ${median}`);
@@ -314,7 +325,9 @@ test('a translated drag verifies from before the press, moves open-loop while th
         assert.ok(dist(e.pos, prev) <= 64 * Math.SQRT2, JSON.stringify(e));
         prev = e.pos;
       }
-      assert.ok(dist(ev[up]!.pos, to) <= 12, `released at ${JSON.stringify(ev[up]!.pos)}`);
+      // Open loop: the simulated acceleration makes the fine gain vary by 2 to 3 % with the direction of
+      // the path (the lengths of its reports), so an 800 px path lands within about 2 % of it.
+      assert.ok(dist(ev[up]!.pos, to) <= 16, `released at ${JSON.stringify(ev[up]!.pos)}`);
       assert.equal(h.sim.mask, 0);
     } finally {
       await h.close();
@@ -376,8 +389,9 @@ test('automated moves (keep-awake, probes) never leave the inner margin over 10 
     const h = await sim({ seed, accel, monitors: [{ x: 0, y: 0, width: size.width, height: size.height }] });
     const rand = mulberry32(seed);
     try {
-      await h.adapter.calibrate(sig());
+      // The calibration's probes and re-centring are automated moves too.
       const from = h.sim.events.length;
+      await h.adapter.calibrate(sig());
       const total = seed === 3 ? 10_000 - steps : 3_400;
       for (let i = 0; i < total; i++, steps++) {
         if (rand() < 0.015) {
@@ -624,5 +638,288 @@ test('Proxmox relative mode end to end: desktop_pointer_locate, desktop_pointer_
     await core.shutdown();
     await pve.close();
     await rfb.close();
+  }
+});
+
+/* ---- regressions found in review ---------------------------------------------------------------- */
+
+test('a blinking caret near a corner is never taken for a hidden cursor there: POINTER_NOT_FOUND', async () => {
+  for (const drawn of ['hardware', 'hidden'] as const) {
+    // The caret shows in the jog's second look only, where a cursor arriving at the far end would.
+    const h = await sim({ drawn, caret: { at: { x: 12, y: 6 }, periodMs: 1e9 }, monitors: [{ x: 0, y: 0, width: 1280, height: 720 }] });
+    let k = 0;
+    h.adapter.trace = (e) => { if (e.kind === 'jog') k = e.confirm ? 1 : 0; };
+    h.sim.onCapture = () => { h.sim.caretVisible = ++k === 2; };
+    try {
+      const e = await failure(h.adapter.locate(sig()));
+      assert.deepEqual([e.body.code, e.body.cause], ['POINTER_NOT_FOUND', 'indeterminate'], drawn);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+/** A jog by the sim itself: the three looks of §5.3 and the context of a measured gain of 1. */
+async function simJog(s: SimDesktop, jog: { dx: number; dy: number }, beforeC?: () => void) {
+  await s.connect();
+  const expected = s.viewportHotspot();
+  const cap = () => s.facets.screen!.capture({ maxAgeMs: 0 }, sig());
+  const a = await cap();
+  await s.facets.pointer!.moveRelative!(jog, sig());
+  const b = await cap();
+  await s.facets.pointer!.moveRelative!({ dx: -jog.dx, dy: -jog.dy }, sig());
+  beforeC?.();
+  const c = await cap();
+  const ctx = { jog, expectedTravel: jog, expected, searchRadius: 16, fidelity: 'lossless' as const, fineSamples: 3, fineSpread: 0 };
+  return analyseJog({ a, b, c }, ctx);
+}
+
+test('jog polarity: a departure whose far end lands on a highlighted control is no arrival; a rest under a highlight is an arrival with the hotspot unknown', async () => {
+  // At rest outside the control, the jog ends on it: the far end hides in the highlight; the rest side
+  // shows background in B (a departure), which says nothing about where the far end is.
+  const control = { rect: { x: 170, y: 170, width: 140, height: 70 }, fill: [225, 225, 225] as const, highlight: { colour: [80, 140, 230] as const, fadeMs: 0 } };
+  let ev = await simJog(new SimDesktop({ monitors: [{ x: 0, y: 0, width: 400, height: 300 }], cursor: { x: 150, y: 150 }, controls: [control] }), { dx: 40, dy: 40 });
+  assert.notEqual(ev.kind, 'arrival', JSON.stringify(ev));
+  assert.notEqual(ev.kind, 'paired', JSON.stringify(ev));
+
+  // At rest on a highlighted control with a hand cursor, the jog leaves it: the far end is the evidence,
+  // and the resting shape is unseen, so its hotspot is uncertain.
+  const hand = { ...control, cursor: 'hand' as const };
+  ev = await simJog(new SimDesktop({ monitors: [{ x: 0, y: 0, width: 400, height: 300 }], cursor: { x: 280, y: 220 }, controls: [hand] }), { dx: 40, dy: 40 });
+  assert.equal(ev.kind, 'arrival', JSON.stringify(ev));
+  if (ev.kind === 'arrival') {
+    assert.ok(dist(ev.rest, { x: 280, y: 220 }) <= ev.hotspot.uncertaintyPx + ev.extrapolationPx, JSON.stringify(ev));
+    assert.ok(ev.hotspot.uncertaintyPx >= 6, JSON.stringify(ev));
+  }
+
+  // The same, but a person moves the cursor away before the last look: the rest has changed.
+  const s = new SimDesktop({ monitors: [{ x: 0, y: 0, width: 400, height: 300 }], cursor: { x: 280, y: 220 }, controls: [hand] });
+  ev = await simJog(s, { dx: 40, dy: 40 }, () => s.place({ x: 60, y: 60 }));
+  assert.equal(ev.kind, 'disturbed', JSON.stringify(ev));
+});
+
+test('a cancelled move or drag leaves the position unknown: a click at the old target lands there', async () => {
+  for (const seed of SEEDS) {
+    // A move to B is cancelled half way; the track still said A.
+    let h = await sim({ seed, accel: PRESETS['smooth-default'], monitors: [{ x: 0, y: 0, width: 1280, height: 720 }] });
+    try {
+      const A = { x: 300, y: 200 };
+      await h.adapter.moveTo({ to: A, purpose: 'user' }, sig());
+      const ctl = new AbortController();
+      let n = 0;
+      h.sim.onRelative = () => { if (++n === 3) ctl.abort(new Error('cancelled')); };
+      await assert.rejects(h.adapter.moveTo({ to: { x: 1100, y: 600 }, purpose: 'user' }, ctl.signal));
+      h.sim.onRelative = null;
+      assert.ok(dist(h.sim.viewportHotspot(), A) > TOL, 'the cancelled move moved the pointer');
+      ok(await h.call('desktop_screenshot', {}));
+      ok(await h.call('desktop_mouse_click', { x: A.x, y: A.y }));
+      const press = buttonEvents(h).find((b) => b.down)!;
+      assert.ok(dist(press.pos, A) <= TOL, `seed ${seed}: pressed at ${JSON.stringify(press.pos)}`);
+    } finally {
+      await h.close();
+    }
+    // A drag is cancelled in the middle of its path; the track said `from`.
+    h = await sim({ seed, accel: PRESETS.none, monitors: [{ x: 0, y: 0, width: 1280, height: 720 }] });
+    try {
+      await h.adapter.calibrate(sig());
+      const from = { x: 300, y: 300 };
+      const ctl = new AbortController();
+      let n = 0;
+      h.sim.onRelative = () => { if (h.sim.mask !== 0 && ++n === 4) ctl.abort(new Error('cancelled')); };
+      await assert.rejects(h.adapter.drag(from, { x: 900, y: 600 }, 'left', ctl.signal));
+      h.sim.onRelative = null;
+      const mark = h.sim.events.length;
+      ok(await h.call('desktop_screenshot', {}));
+      ok(await h.call('desktop_mouse_click', { x: from.x, y: from.y }));
+      const press = h.sim.events.slice(mark).find((e) => e.kind === 'button' && e.down)!;
+      assert.ok(dist(press.pos, from) <= TOL, `seed ${seed}: pressed at ${JSON.stringify(press.pos)}`);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('a press whose arrival is unknown blocks locate and jiggle until desktop_release_all; a release owed before a reconnect is settled by its cleanup', async () => {
+  let h = await sim({ cursor: { x: 600, y: 400 }, monitors: [{ x: 0, y: 0, width: 1280, height: 720 }] });
+  try {
+    ok(await h.call('desktop_screenshot', {}));
+    h.sim.onButton = (_b, down) => { if (down) throw err('BACKEND_FAILED', 'sim: the press may or may not have arrived', { input: 'unknown' }); };
+    errorOf(await h.call('desktop_mouse_click', { action: 'down' }));
+    h.sim.onButton = null;
+    const before = h.sim.events.length;
+    for (const [what, p] of [['locate', h.adapter.locate(sig())], ['jiggle', h.adapter.jiggle(sig())]] as const) {
+      const e = await failure(p);
+      assert.equal(e.body.code, 'INPUT_HELD', what);
+    }
+    assert.deepEqual(h.sim.events.slice(before).filter((e) => e.kind === 'rel'), []);
+    ok(await h.call('desktop_release_all', {}));
+    await h.adapter.locate(sig());
+  } finally {
+    await h.close();
+  }
+  // The release of a click cannot be sent; the connection drops; the reconnect sends it.
+  h = await sim({ cursor: { x: 600, y: 400 }, monitors: [{ x: 0, y: 0, width: 1280, height: 720 }] });
+  try {
+    await h.adapter.calibrate(sig());
+    h.sim.onButton = (_b, down) => { if (!down) throw err('SESSION_LOST', 'sim: the release could not be written', { input: 'not_sent' }); };
+    errorOf(await h.call('desktop_mouse_click', {}));
+    h.sim.onButton = null;
+    h.sim.drop();
+    (await h.runtime.acquire(sig()))();
+    assert.equal(h.sim.mask, 0);
+    assert.deepEqual(h.adapter.heldButtons(), []);
+    await h.adapter.locate(sig());
+  } finally {
+    await h.close();
+  }
+});
+
+test('a click right after a verified move observes the cursor: a person moved it in between', async () => {
+  for (const seed of SEEDS) {
+    const h = await sim({ seed, accel: PRESETS['smooth-default'], monitors: [{ x: 0, y: 0, width: 1280, height: 720 }] });
+    try {
+      const target = { x: 500 + seed * 30, y: 300 };
+      ok(await h.call('desktop_screenshot', {}));
+      ok(await h.call('desktop_mouse_move', { x: target.x, y: target.y }));
+      h.sim.place({ x: target.x + 150, y: target.y + 90 });
+      ok(await h.call('desktop_mouse_click', { x: target.x, y: target.y }));
+      const press = buttonEvents(h).find((b) => b.down)!;
+      assert.ok(dist(press.pos, target) <= TOL, `seed ${seed}: pressed at ${JSON.stringify(press.pos)}`);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('a gain more than doubled across a resize: the jog gains are demoted too, moves and a corner move converge', async () => {
+  for (const seed of SEEDS) {
+    const h = await sim({ seed, accel: PRESETS['smooth-default'], monitors: [{ x: 0, y: 0, width: 1280, height: 720 }] });
+    try {
+      await h.adapter.calibrate(sig());
+      h.sim.resize(1024, 640);
+      h.sim.baseGain = 2.5;
+      for (const to of [{ x: 300, y: 200 }, { x: 800, y: 500 }, { x: 120, y: 560 }, { x: 1023, y: 639 }]) {
+        const o = await h.adapter.moveTo({ to, purpose: 'user' }, sig());
+        const where = `seed ${seed} to ${JSON.stringify(to)}: ${JSON.stringify(o)} hotspot ${JSON.stringify(h.sim.viewportHotspot())}`;
+        assert.equal(o.confidence, 'verified', where);
+        assert.ok(dist(h.sim.viewportHotspot(), to) <= TOL, where);
+      }
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('a resize while a click moves the pointer refuses the press with FRAME_STALE, input sent', async () => {
+  const h = await sim({ accel: PRESETS['smooth-default'], monitors: [{ x: 0, y: 0, width: 1280, height: 720 }] });
+  try {
+    ok(await h.call('desktop_screenshot', {}));
+    let n = 0;
+    h.sim.onRelative = () => { if (++n === 3) h.sim.resize(1024, 640); };
+    const e = errorOf(await h.call('desktop_mouse_click', { x: 1000, y: 600 }));
+    assert.deepEqual([e.code, e.input], ['FRAME_STALE', 'sent'], JSON.stringify(e));
+    assert.deepEqual(buttonEvents(h), []);
+  } finally {
+    await h.close();
+  }
+});
+
+test('pointer.verify "never" still verifies where a drag starts', async () => {
+  for (const seed of SEEDS) {
+    const h = await sim({ seed, pointer: { verify: 'never' }, accel: PRESETS['smooth-default'], monitors: [{ x: 0, y: 0, width: 1280, height: 720 }] });
+    try {
+      await h.adapter.calibrate(sig());
+      h.sim.place({ x: 900, y: 150 });
+      const from = { x: 300 + seed * 40, y: 400 };
+      await h.adapter.drag(from, { x: 700, y: 500 }, 'left', sig());
+      const press = buttonEvents(h).find((b) => b.down)!;
+      assert.ok(dist(press.pos, from) <= TOL, `seed ${seed}: pressed at ${JSON.stringify(press.pos)}`);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('a reported position that arrives late is not taken for the end of the move', async () => {
+  for (const delay of [40, 80]) {
+    const h = await sim({ reportPosition: true, reportDelayMs: delay, accel: PRESETS['smooth-low'], monitors: [{ x: 0, y: 0, width: 1280, height: 720 }] });
+    try {
+      for (const to of [{ x: 100, y: 80 }, { x: 1200, y: 650 }, { x: 640, y: 360 }]) {
+        const o = await h.adapter.moveTo({ to, purpose: 'user' }, sig());
+        assert.equal(o.evidence, 'reported');
+        assert.ok(dist(h.sim.viewportHotspot(), to) <= TOL, `delay ${delay}: ${JSON.stringify(o)} hotspot ${JSON.stringify(h.sim.viewportHotspot())}`);
+        assert.ok(dist(o.position!, h.sim.viewportHotspot()) <= 0.5, JSON.stringify(o));
+      }
+      assert.deepEqual(h.sim.events.filter((e) => e.kind === 'capture'), []);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('desktop_pointer_calibrate after the gain changed measures the new gain', async () => {
+  for (const hints of [undefined, { maxDelta: 127, minIntervalMs: 4, cruiseDelta: 20 }]) {
+    const h = await sim({ accel: PRESETS.none, monitors: [{ x: 0, y: 0, width: 1280, height: 720 }], ...(hints ? { hints } : {}) });
+    try {
+      await h.adapter.calibrate(sig());
+      h.sim.baseGain = 2.5;
+      await h.adapter.calibrate(sig());
+      const g = h.adapter.track().gain;
+      const near = (v: number) => Math.abs(v - 2.5) / 2.5 < 0.05;
+      assert.ok(near(g.fine.x) && near(g.fine.y) && near(g.cruise.x) && near(g.cruise.y), `cruiseDelta ${hints?.cruiseDelta ?? 24}: ${JSON.stringify(g)}`);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('locate() on smooth-high: a cursor on the taller left monitor of a bottom-aligned concave three', async () => {
+  const monitors = [{ x: 0, y: 0, width: 1280, height: 1000 }, { x: 1280, y: 280, width: 1280, height: 720 }, { x: 2560, y: 0, width: 1280, height: 1000 }];
+  for (const start of [{ x: 600, y: 100 }, { x: 200, y: 900 }, { x: 3400, y: 60 }]) {
+    const h = await sim({ monitors, viewport: 1, cursor: start, accel: PRESETS['smooth-high'] });
+    try {
+      const t0 = h.clock.now();
+      const o = await h.adapter.locate(sig());
+      const where = `from ${JSON.stringify(start)}: ${JSON.stringify(o)}, hotspot ${JSON.stringify(h.sim.viewportHotspot())}, ${h.clock.now() - t0} ms`;
+      assert.ok(dist(o.position!, h.sim.viewportHotspot()) <= o.uncertaintyPx! + 0.5, where);
+      assert.ok(h.clock.now() - t0 <= 20_000, where);
+      assert.ok(stopsOf(o) <= 36, where);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('a scaled default frame: desktop_pointer_locate answers in its pixels, POINTER_NOT_CONVERGED from desktop_mouse_move carries no source pixels', async () => {
+  const h = await sim({ pointer: { tolerancePx: 1 }, cursor: { x: 900, y: 500 }, monitors: [{ x: 0, y: 0, width: 1280, height: 720 }] });
+  try {
+    ok(await h.call('desktop_screenshot', { maxWidth: 640 }));
+    const s = ok(await h.call('desktop_pointer_locate', {})).structured as { position: Point };
+    const hs = h.sim.viewportHotspot();
+    assert.ok(dist(s.position, { x: hs.x / 2, y: hs.y / 2 }) <= 2, JSON.stringify(s));
+    // The bottom-right corner is seen by the far end of a jog only: the extrapolation exceeds 1 px.
+    const r = await h.call('desktop_mouse_move', { x: 639, y: 359 });
+    const e = errorOf(r);
+    assert.equal(e.code, 'POINTER_NOT_CONVERGED', JSON.stringify(e));
+    const d = e.details as { position: Point | null; frameId: string | null };
+    assert.ok(d.position && d.position.x <= 640 && d.position.y <= 360 && d.frameId, JSON.stringify(d));
+    assert.ok(!/\b1279\b|\b1278\b|\b719\b|\b718\b/.test(JSON.stringify(r)), JSON.stringify(r));
+  } finally {
+    await h.close();
+  }
+});
+
+test('jiggle() and locate() before the first frame establish the screen size themselves', async () => {
+  for (const what of ['jiggle', 'locate'] as const) {
+    const h = await sim({ sizeUnknownUntilCapture: true, monitors: [{ x: 0, y: 0, width: 1280, height: 720 }] });
+    try {
+      if (what === 'jiggle') await h.adapter.jiggle(sig());
+      else {
+        const o = await h.adapter.locate(sig());
+        assert.ok(dist(o.position!, h.sim.viewportHotspot()) <= o.uncertaintyPx! + 0.5, JSON.stringify(o));
+      }
+    } finally {
+      await h.close();
+    }
   }
 });

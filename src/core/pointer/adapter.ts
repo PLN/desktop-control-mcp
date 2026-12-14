@@ -7,7 +7,7 @@ import type { Session } from '../../api/frontend.js';
 import type { Delta, Point, Size } from '../../api/geometry.js';
 import type { CalibrationReport, MoveOutcome, MoveRequest, NudgeRequest, PointerAdapter, PointerTrack, TargetLock } from '../../api/services.js';
 import { cleanupSignal } from '../clock.js';
-import { err, isControlError, override, toControlError } from '../errors.js';
+import { err, isControlError, override, toControlError, type ControlError } from '../errors.js';
 import { notSent, partial, releaseFailed, unknownState } from '../keys/service.js';
 import type { InputGateImpl } from '../input-gate.js';
 import type { PointerConfig, TargetConfig } from '../registry.js';
@@ -38,6 +38,13 @@ export interface PointerHost {
   live(): AbortSignal;
   /** Buttons whose release could not be written go to the reconnect cleanup record (§4.1). */
   unreleased(ids: readonly string[]): void;
+  /**
+   * Buttons in the reconnect cleanup record: a press whose arrival is unknown, or a release that could not
+   * be written. They may be held on the target, so nothing closed-loop runs while they are there.
+   */
+  pendingButtons?(): readonly string[];
+  /** The display layout revision, which a translated move is bound to with the epoch and generation. */
+  layoutRev?(): number;
   /** These buttons are released by now: drop them from the reconnect cleanup record. */
   cleared(ids: readonly string[]): void;
   /** The whole framebuffer, for the cursor detector (FramePipeline.raw). Absent: no closed loop. */
@@ -75,6 +82,7 @@ export class PointerAdapterImpl implements PointerAdapter {
       track: this.trackState,
       facet: () => this.facet(),
       viewport: () => this.viewport(),
+      size: () => host.size(),
       capture: (req, signal) => {
         if (!host.capture) throw err('CAPABILITY_UNAVAILABLE', 'this target has no screen, so the cursor cannot be seen', { target: host.target, cause: 'no_facet', input: 'not_sent' });
         return host.capture(req, signal);
@@ -90,18 +98,27 @@ export class PointerAdapterImpl implements PointerAdapter {
     });
   }
 
-  /** Buttons held on the target: by a session, by this adapter, or owed a release that could not be sent. */
+  /**
+   * Buttons that may be held on the target: by a session, by this adapter, owed a release that could not
+   * be sent, or in the reconnect cleanup record (a press whose arrival is unknown).
+   */
   heldButtons(): string[] {
     const ids = new Set<string>();
     for (const h of this.host.gate.held()) if (h.id.startsWith('button ')) ids.add(h.id);
     for (const id of this.pressing) ids.add(id);
     for (const id of this.owed) ids.add(id);
+    for (const id of this.host.pendingButtons?.() ?? []) if (id.startsWith('button ')) ids.add(id);
     return [...ids];
   }
 
   /** A release of this button could not be sent; the next pointer event releases it. */
   noteReleaseOwed(id: string): void {
     this.owed.add(id);
+  }
+
+  /** The release of this button was sent (the reconnect cleanup): nothing is owed any more. */
+  clearReleaseOwed(id: string): void {
+    this.owed.delete(id);
   }
 
   async moveTo(req: MoveRequest, signal: AbortSignal): Promise<MoveOutcome> {
@@ -168,7 +185,9 @@ export class PointerAdapterImpl implements PointerAdapter {
       throw partial(live.reason ?? err('SESSION_LOST', 'the connection was replaced while the button event was being written', { target: this.host.target }), true, 'unknown');
     }
     this.host.gate.noteInput('pointer');
-    if (down) this.owed.delete(id);
+    this.owed.delete(id);
+    // A release that was written settles every earlier doubt about this button.
+    if (!down) this.host.cleared([id]);
     if (session) this.host.gate.noteHeld(id, session, down);
   }
 
@@ -238,7 +257,9 @@ export class PointerAdapterImpl implements PointerAdapter {
     // Releases owed from before (a release that could not be sent, a reconnect, a pointer mode
     // switch): no session holds them any more, but the target may.
     const facet = this.host.pointer();
-    for (const id of [...this.owed]) {
+    // The cleanup record's buttons too (a press whose arrival is unknown): the target may hold them now.
+    const pending = (this.host.pendingButtons?.() ?? []).filter((id) => id.startsWith('button '));
+    for (const id of new Set([...this.owed, ...pending])) {
       if (released.includes(id) || failed.some((f) => f.id === id) || r.recorded.includes(id)) continue;
       if (!facet) break;
       try {
@@ -312,6 +333,7 @@ export class PointerAdapterImpl implements PointerAdapter {
     }
     return this.relative(() => this.withLock('desktop_pointer_locate', async () => {
       this.engine.requireNotHeld('finding the cursor');
+      await this.ensureSize(sig);
       const r = await this.recover(sig);
       this.engine.setVerified(r.fix);
       const notes = [r.stage === 1 ? 'seen where it was' : r.stage === 2 ? `found in a corner after ${r.stops} corner check(s)` : `found by the sweep after ${r.stops} stop(s)`];
@@ -326,7 +348,12 @@ export class PointerAdapterImpl implements PointerAdapter {
     const facet = this.facet();
     const mode = facet.mode();
     if (mode.native.includes('relative') && facet.moveRelative && facet.relative) {
-      return this.relative(() => this.withLock('desktop_pointer_calibrate', () => calibrateRelative(this.engine, this.sig(signal))));
+      const sig = this.sig(signal);
+      return this.relative(() => this.withLock('desktop_pointer_calibrate', async () => {
+        this.engine.requireNotHeld('calibration');
+        await this.ensureSize(sig);
+        return calibrateRelative(this.engine, sig);
+      }));
     }
     if (mode.native.includes('absolute') && (facet.absoluteAccuracy ?? 'exact') === 'exact') {
       return { kind: 'not-needed', samples: 0, notes: ['the pointer is exact and absolute: source pixels map one to one'] };
@@ -344,9 +371,36 @@ export class PointerAdapterImpl implements PointerAdapter {
     return this.trackState.get();
   }
 
-  /** A reconnect or resize: the position becomes unknown. */
+  /** A reconnect, resize or pointer mode switch: the position becomes unknown, the gains are demoted. */
   invalidate(): void {
     this.trackState.invalidate();
+    this.engine.invalidate();
+  }
+
+  /** Before the first frame the viewport is unknown: one refreshed capture establishes it. */
+  private async ensureSize(signal: AbortSignal): Promise<void> {
+    if (this.host.size() || !this.host.capture) return;
+    await this.host.capture({ maxAgeMs: 0 }, signal);
+  }
+
+  /**
+   * Binds a translated operation to the connection, framebuffer epoch and display layout its source
+   * coordinates were taken in: the returned check throws FRAME_STALE once any of them moved on.
+   */
+  private frameBinding(): () => void {
+    const gen = this.host.generation();
+    let epoch = this.host.epoch();
+    const rev = this.host.layoutRev?.() ?? 0;
+    return () => {
+      const t = this.host.target;
+      // Epoch 0: no frame was seen before the call, so no coordinates came from one; the first is adopted.
+      if (epoch === 0) epoch = this.host.epoch();
+      const cause = this.host.generation() !== gen ? 'reconnected' : this.host.epoch() !== epoch ? 'resized' : (this.host.layoutRev?.() ?? 0) !== rev ? 'layout_changed' : null;
+      if (!cause) return;
+      throw err('FRAME_STALE', `the screen ${cause === 'resized' ? 'was resized' : cause === 'reconnected' ? 'connection was re-established' : 'layout changed'} while the pointer was moving; the target's coordinates no longer address the screen, and nothing was pressed`, {
+        target: t, cause, input: 'not_sent', next: [{ tool: 'desktop_screenshot', args: { target: t } }],
+      });
+    };
   }
 
   private async sendAbsolute(facet: PointerFacet, to: Point, signal: AbortSignal): Promise<void> {
@@ -471,7 +525,7 @@ export class PointerAdapterImpl implements PointerAdapter {
    * pure moves shorter than 8 px; with a button held the move is open loop and says so (§5.9). A move
    * that precedes a press is refused when it is not within the tolerance (D14).
    */
-  private async translatedMove(req: MoveRequest, signal: AbortSignal): Promise<MoveOutcome> {
+  private async translatedMove(req: MoveRequest, signal: AbortSignal, check = this.frameBinding()): Promise<MoveOutcome> {
     const verify = req.verify ?? this.host.config.verify;
     const tolerance = req.tolerancePx ?? this.host.config.tolerancePx;
     const held = this.heldButtons();
@@ -480,6 +534,7 @@ export class PointerAdapterImpl implements PointerAdapter {
     const clamped = this.engine.clampTarget(req.to, req.purpose);
     const openLoop = async (why: string): Promise<MoveOutcome> => {
       const r = await this.engine.openLoop(req.to, req.purpose, signal);
+      check();
       return { path: 'translated-relative', position: r.position, confidence: 'estimated', uncertaintyPx: r.uncertaintyPx, notes: [why, ...clampNote(req, clamped)] };
     };
     if (held.length) {
@@ -490,20 +545,26 @@ export class PointerAdapterImpl implements PointerAdapter {
     if (verify === 'auto' && !req.press && known && Math.hypot(clamped.x - known.x, clamped.y - known.y) < MIN_VERIFIED_MOVE_PX) {
       return openLoop(`not verified: a move of less than ${MIN_VERIFIED_MOVE_PX} px`);
     }
-    const r = await this.engine.translateTo(req.to, req.purpose, tolerance, signal);
+    const mark = this.engine.reportsSent;
+    const r = await this.engine.translateTo(req.to, req.purpose, tolerance, signal, { observe: req.press === true, check });
     const base = this.translatedOutcome(r, clampNote(req, clamped));
     if (r.status === 'ok') return base;
-    const details = { position: r.position, uncertaintyPx: r.uncertaintyPx, residualPx: r.residualPx, hotspotUncertaintyPx: r.fix.hotspotUncertaintyPx, shape: r.fix.shape, iterations: r.iterations, tolerancePx: tolerance };
+    // A refusal says "sent" only when this call moved the pointer.
+    const input = this.engine.reportsSent > mark ? 'sent' : 'not_sent';
+    const details = { position: r.position, uncertaintyPx: r.uncertaintyPx, residualPx: r.residualPx, hotspotUncertaintyPx: r.fix.hotspotUncertaintyPx, extrapolationPx: r.fix.extrapolationPx, shape: r.fix.shape, iterations: r.iterations, tolerancePx: tolerance };
     if (r.status === 'hotspot') {
       if (!req.press) {
         return { ...base, notes: [...base.notes, `the cursor's shape (${r.fix.shape}) leaves its hotspot uncertain by ${r.fix.hotspotUncertaintyPx} px, more than the tolerance of ${tolerance} px`] };
       }
       throw err('POINTER_NOT_CONVERGED', `the pointer reached the target, but the cursor's shape leaves its hotspot uncertain by ${r.fix.hotspotUncertaintyPx} px, more than the tolerance of ${tolerance} px; nothing was pressed`, {
-        target: this.host.target, cause: 'hotspot_uncertain', input: 'sent', retryable: false, details,
+        target: this.host.target, cause: 'hotspot_uncertain', input, retryable: false, details,
       });
     }
-    throw err('POINTER_NOT_CONVERGED', `the pointer did not get within ${tolerance} px of the target in ${r.iterations} iterations (${r.uncertaintyPx} px off)${req.press ? '; nothing was pressed' : ''}`, {
-      target: this.host.target, cause: 'residual', input: 'sent', retryable: false, details,
+    const why = r.residualPx <= tolerance && r.fix.extrapolationPx > 0
+      ? `the pointer is within ${tolerance} px of the target as far as it was seen, but the last fix saw only the far end of its jog and extrapolating back from it adds ${r.fix.extrapolationPx} px (${r.uncertaintyPx} px in all)`
+      : `the pointer did not get within ${tolerance} px of the target in ${r.iterations} iterations (${r.uncertaintyPx} px off)`;
+    throw err('POINTER_NOT_CONVERGED', `${why}${req.press ? '; nothing was pressed' : ''}`, {
+      target: this.host.target, cause: 'residual', input, retryable: false, details,
       next: [{ tool: 'desktop_pointer_calibrate', args: { target: this.host.target } }],
     });
   }
@@ -517,25 +578,31 @@ export class PointerAdapterImpl implements PointerAdapter {
     return out;
   }
 
-  /** A nudge in pixels on a relative pointer: through the gains, verified as the policy says (§5.2). */
+  /**
+   * A nudge in pixels on a relative pointer: through the gains, verified as the policy says (§5.2). A
+   * verified nudge starts from a current fix, never from a stale or unknown track.
+   */
   private async relativePx(req: NudgeRequest, signal: AbortSignal): Promise<MoveOutcome> {
     const verify = this.host.config.verify;
+    const len = Math.hypot(req.by.dx, req.by.dy);
+    if ((verify === 'always' || (verify === 'auto' && len >= MIN_VERIFIED_MOVE_PX)) && !this.heldButtons().length) {
+      const check = this.frameBinding();
+      const mark = this.engine.reportsSent;
+      const { fix } = await this.engine.currentFix(signal);
+      check();
+      const to = { x: Math.round(fix.position.x + req.by.dx), y: Math.round(fix.position.y + req.by.dy) };
+      const r = await this.engine.translateTo(to, req.purpose, this.host.config.tolerancePx, signal, { check });
+      if (r.status !== 'residual') return { ...this.translatedOutcome(r, []), path: 'native-relative' };
+      throw err('POINTER_NOT_CONVERGED', `the pointer did not get within ${this.host.config.tolerancePx} px of the point (${r.uncertaintyPx} px off)`, {
+        target: this.host.target, cause: 'residual', input: this.engine.reportsSent > mark ? 'sent' : 'not_sent', retryable: false,
+        details: { position: r.position, uncertaintyPx: r.uncertaintyPx, iterations: r.iterations },
+        next: [{ tool: 'desktop_pointer_calibrate', args: { target: this.host.target } }],
+      });
+    }
     const t = this.trackState.get();
     const known = t.pos && t.generation === this.host.generation() && t.epoch === this.host.epoch() ? t.pos : null;
-    const len = Math.hypot(req.by.dx, req.by.dy);
     if (known) {
       const to = { x: Math.round(known.x + req.by.dx), y: Math.round(known.y + req.by.dy) };
-      if (verify === 'always' || (verify === 'auto' && len >= MIN_VERIFIED_MOVE_PX)) {
-        if (!this.heldButtons().length) {
-          const r = await this.engine.translateTo(to, req.purpose, this.host.config.tolerancePx, signal);
-          if (r.status !== 'residual') return { ...this.translatedOutcome(r, []), path: 'native-relative' };
-          throw err('POINTER_NOT_CONVERGED', `the pointer did not get within ${this.host.config.tolerancePx} px of the point (${r.uncertaintyPx} px off)`, {
-            target: this.host.target, cause: 'residual', input: 'sent', retryable: false,
-            details: { position: r.position, uncertaintyPx: r.uncertaintyPx, iterations: r.iterations },
-            next: [{ tool: 'desktop_pointer_calibrate', args: { target: this.host.target } }],
-          });
-        }
-      }
       const r = await this.engine.openLoop(to, req.purpose, signal);
       return { path: 'native-relative', position: r.position, confidence: 'estimated', uncertaintyPx: r.uncertaintyPx, notes: ['dead reckoning through the learned gains'] };
     }
@@ -550,11 +617,14 @@ export class PointerAdapterImpl implements PointerAdapter {
   }
 
   /**
-   * A translated drag (§5.9, D18): refused without proven gains; `from` verified before the press; the
-   * path open loop with no jog and no capture; the release guaranteed; a jog fix after it.
+   * A translated drag (§5.9, D18): refused while a button is held or without proven gains; `from`
+   * verified before the press whatever pointer.verify says; the path open loop with no jog and no
+   * capture; the release guaranteed; a jog fix after it. The drop itself stays an estimate (estimatedEnd).
    */
   private async translatedDrag(facet: PointerFacet, from: Point, to: Point, button: PointerButton, signal: AbortSignal): Promise<MoveOutcome> {
     const t = this.host.target;
+    const check = this.frameBinding();
+    this.engine.requireNotHeld('a drag');
     const fine = this.trackState.gains.get('fine');
     if (fine.samples < GAIN_PROVEN) {
       throw err('POINTER_NOT_CONVERGED', `a drag on this relative pointer needs a proven gain (${fine.samples} of ${GAIN_PROVEN} fine samples), because its path runs without verification; nothing was sent`, {
@@ -563,11 +633,11 @@ export class PointerAdapterImpl implements PointerAdapter {
         details: { gain: { fine } },
       });
     }
-    this.engine.requireNotHeld('a drag');
     const live = this.host.live();
     const sig = AbortSignal.any([signal, live]);
     const tolerance = this.host.config.tolerancePx;
-    const start = await this.translatedMove({ to: from, purpose: 'user', press: true, tolerancePx: tolerance }, sig);
+    const start = await this.translatedMove({ to: from, purpose: 'user', press: true, verify: 'always', tolerancePx: tolerance }, sig, check);
+    check();
     const end = clampToViewport(to, this.viewport());
     const id = `button ${button}`;
     let pressed = false;
@@ -598,12 +668,21 @@ export class PointerAdapterImpl implements PointerAdapter {
     const spread = Math.max(0.05, fine.spread);
     const estimatedEnd = { position: estimated, uncertaintyPx: Math.round((path!.pathPx * spread + (start.uncertaintyPx ?? 0)) * 10) / 10 };
     this.engine.setEstimated(estimated, estimatedEnd.uncertaintyPx);
-    // After the release, a jog fix says where the drop actually was.
+    // After the release, a jog fix says where the drop actually was. Finding nothing leaves the
+    // estimate; a cancelled or lost call does not: the jog may have moved the pointer.
     let fix: Fix | null = null;
     try {
       const r = await this.engine.jogFix(estimated, { searchRadius: 16 + estimatedEnd.uncertaintyPx }, sig);
       if (r.kind === 'fix') fix = r.fix;
-    } catch {
+    } catch (e) {
+      const ce = toControlError(e);
+      if (sig.aborted || ce.body.code !== 'POINTER_NOT_FOUND') {
+        this.trackState.set(null, 'unknown', this.host.clock.now(), this.host.generation(), this.host.epoch(), null);
+        throw override(partial(e, true) as ControlError, {
+          situation: `the drag was made and the button released, but the check of where it ended was interrupted: ${ce.body.situation}`,
+          details: { ...(ce.body.details ?? {}), dragCompleted: true, estimatedEnd },
+        });
+      }
       fix = null;
     }
     if (fix) {

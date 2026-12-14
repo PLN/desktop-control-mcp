@@ -47,14 +47,30 @@ function outcomeJson(t: TargetHandle, o: MoveOutcome, rec: FrameRecord | null): 
 export function convergenceError(e: unknown, t: TargetHandle, rec: FrameRecord | null, retry: { tool: string; args: Record<string, unknown> } | null): unknown {
   if (!isControlError(e) || e.body.code !== 'POINTER_NOT_CONVERGED') return e;
   const d = e.body.details ?? {};
-  const src = d.position as Point | undefined;
-  const pos = src ? imagePos(t, rec, src) : null;
-  const details: Record<string, unknown> = { ...d, position: pos, frameId: pos && rec ? rec.id : null };
-  const set: Partial<ErrorBody> = { details };
+  const set: Partial<ErrorBody> = {};
+  if (d.position !== undefined) {
+    // Source pixels never reach the caller: the position is mapped into the frame, or withheld.
+    const src = d.position as Point | null;
+    const pos = src ? imagePos(t, rec, src) : null;
+    set.details = { ...d, position: pos, frameId: pos && rec ? rec.id : null };
+  }
   if (e.body.cause === 'hotspot_uncertain' && retry && typeof d.uncertaintyPx === 'number') {
     set.next = [{ tool: retry.tool, args: { ...retry.args, target: t.name, tolerancePx: Math.ceil(d.uncertaintyPx) }, why: 'accept the stated uncertainty of the cursor\'s hotspot' }];
   }
   return override(e, set);
+}
+
+/**
+ * Right before a press, the frame the coordinates came from must still address the screen: a resize,
+ * reconnect or layout change during the move refuses the press (FRAME_STALE). The pointer moved already.
+ */
+function stillCurrent(t: TargetHandle, call: ToolCall, rec: FrameRecord): void {
+  try {
+    t.frames.toSource(call.session, { x: 0, y: 0 }, rec.id);
+  } catch (e) {
+    if (!isControlError(e) || e.body.code !== 'FRAME_STALE') throw e;
+    throw override(e, { situation: `${e.body.situation}; the pointer was moved, nothing was pressed`, input: 'sent', retryable: false });
+  }
 }
 
 function pair(args: { x?: number; y?: number }, xs: string, ys: string): Point | null {
@@ -312,24 +328,35 @@ const desktopMouseMove: ToolDefinition<Infer<typeof moveArgs>> = {
     }
     if (to) {
       const { source, record } = t.frames.toSource(call.session, to, args.frameId);
-      const o = await t.pointer.moveTo({ to: source, purpose: 'user' }, call.signal);
+      let o: MoveOutcome;
+      try {
+        o = await t.pointer.moveTo({ to: source, purpose: 'user' }, call.signal);
+      } catch (e) {
+        throw convergenceError(e, t, record, null);
+      }
       const pos = imagePos(t, record, o.position);
+      const where = pos ? `to (${pos.x}, ${pos.y}) in frame ${record.id}` : `outside the area of frame ${record.id}`;
+      const notes = o.notes.length ? `\n${o.notes.join('\n')}` : '';
       return observeAfter(args.observe, t, call, {
-        text: `${t.name}: moved the pointer to (${pos?.x ?? to.x}, ${pos?.y ?? to.y}) in frame ${record.id} (${describeOutcome(o)}).`,
+        text: `${t.name}: moved the pointer ${where} (${describeOutcome(o)}).${notes}`,
         structured: { target: t.name, ...outcomeJson(t, o, record) },
       });
     }
     let o: MoveOutcome;
     let record: FrameRecord | null = null;
-    if (args.strictRelative) {
-      o = await t.pointer.nudge({ by: { dx: by!.x, dy: by!.y }, unit: 'counts', strictRelative: true, purpose: 'user' }, call.signal);
-    } else {
-      // dx and dy are pixels of the default frame's image: "move 50 right" means the same everywhere.
-      const origin = t.frames.toSource(call.session, { x: 0, y: 0 }, args.frameId).record;
-      record = origin;
-      const sx = origin.source.width / origin.image.width;
-      const sy = origin.source.height / origin.image.height;
-      o = await t.pointer.nudge({ by: { dx: Math.round(by!.x * sx), dy: Math.round(by!.y * sy) }, unit: 'px', strictRelative: false, purpose: 'user' }, call.signal);
+    try {
+      if (args.strictRelative) {
+        o = await t.pointer.nudge({ by: { dx: by!.x, dy: by!.y }, unit: 'counts', strictRelative: true, purpose: 'user' }, call.signal);
+      } else {
+        // dx and dy are pixels of the default frame's image: "move 50 right" means the same everywhere.
+        const origin = t.frames.toSource(call.session, { x: 0, y: 0 }, args.frameId).record;
+        record = origin;
+        const sx = origin.source.width / origin.image.width;
+        const sy = origin.source.height / origin.image.height;
+        o = await t.pointer.nudge({ by: { dx: Math.round(by!.x * sx), dy: Math.round(by!.y * sy) }, unit: 'px', strictRelative: false, purpose: 'user' }, call.signal);
+      }
+    } catch (e) {
+      throw convergenceError(e, t, record, null);
     }
     const pos = imagePos(t, record, o.position);
     const where = pos && record ? ` to (${pos.x}, ${pos.y}) in frame ${record.id}` : '';
@@ -374,13 +401,15 @@ const desktopMouseClick: ToolDefinition<Infer<typeof clickArgs>> = {
         const retry = { x: at.x, y: at.y, frameId: record.id, ...(args.button ? { button: args.button } : {}), ...(args.count ? { count: args.count } : {}), ...(args.action ? { action: args.action } : {}) };
         throw convergenceError(e, t, record, { tool: 'desktop_mouse_click', args: retry });
       }
+      stillCurrent(t, call, record);
     }
     await afterInput(o !== null, () => action === 'click'
       ? t.pointer.click(b, count, call.signal)
       : t.pointer.button(b, action === 'down', call.signal, call.session));
     const pos = o ? imagePos(t, record, o.position) : null;
     const verb = action === 'click' ? (count === 1 ? 'clicked' : count === 2 ? 'double-clicked' : 'triple-clicked') : `sent ${b} ${action}`;
-    const where = pos && record ? `at (${pos.x}, ${pos.y}) in frame ${record.id} (${describeOutcome(o!)})` : 'at the current pointer position';
+    const where = pos && record ? `at (${pos.x}, ${pos.y}) in frame ${record.id} (${describeOutcome(o!)})`
+      : o && record ? `outside the area of frame ${record.id} (${describeOutcome(o)})` : 'at the current pointer position';
     const held = action === 'down' ? ` The ${b} button is held by this session until action up, desktop_release_all, or the session ends or goes quiet.` : '';
     return observeAfter(args.observe, t, call, {
       text: `${t.name}: ${verb}${action === 'click' ? ` ${b}` : ''} ${where}.${held}`,
@@ -412,7 +441,11 @@ const desktopMouseScroll: ToolDefinition<Infer<typeof scrollArgs>> = {
     let moved = false;
     if (at) {
       const m = t.frames.toSource(call.session, at, args.frameId);
-      await t.pointer.moveTo({ to: m.source, purpose: 'user' }, call.signal);
+      try {
+        await t.pointer.moveTo({ to: m.source, purpose: 'user' }, call.signal);
+      } catch (e) {
+        throw convergenceError(e, t, m.record, null);
+      }
       moved = true;
     }
     await afterInput(moved, () => t.pointer.scroll({ dx, dy: args.dy }, call.signal));
@@ -438,10 +471,17 @@ const desktopMouseDrag: ToolDefinition<Infer<typeof dragArgs>> = {
     const t = need(call.target);
     const a = t.frames.toSource(call.session, { x: args.fromX, y: args.fromY }, args.frameId);
     const b = t.frames.toSource(call.session, { x: args.toX, y: args.toY }, args.frameId);
-    const o = await t.pointer.drag(a.source, b.source, (args.button ?? 'left') as PointerButton, call.signal);
+    let o: MoveOutcome;
+    try {
+      o = await t.pointer.drag(a.source, b.source, (args.button ?? 'left') as PointerButton, call.signal);
+    } catch (e) {
+      throw convergenceError(e, t, a.record, null);
+    }
     const end = imagePos(t, a.record, o.position);
+    const where = end ? `to (${end.x}, ${end.y})` : 'to a point outside its area';
+    const notes = o.notes.length ? `\n${o.notes.join('\n')}` : '';
     return observeAfter(args.observe, t, call, {
-      text: `${t.name}: dragged from (${args.fromX}, ${args.fromY}) to (${end?.x ?? args.toX}, ${end?.y ?? args.toY}) in frame ${a.record.id} (${describeOutcome(o)}).`,
+      text: `${t.name}: dragged from (${args.fromX}, ${args.fromY}) ${where} in frame ${a.record.id} (${describeOutcome(o)}).${notes}`,
       structured: { target: t.name, from: { x: args.fromX, y: args.fromY }, ...outcomeJson(t, o, a.record) },
     });
   },

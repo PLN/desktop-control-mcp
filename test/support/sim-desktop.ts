@@ -171,6 +171,10 @@ export interface SimOptions {
   visibility?: CursorVisibility;
   /** The remote side reports the hotspot (RFB PointerPos). */
   reportPosition?: boolean;
+  /** Each reported position arrives this long after the report that caused it. */
+  reportDelayMs?: number;
+  /** The screen size is unknown (null) until the first capture, as before a framebuffer update. */
+  sizeUnknownUntilCapture?: boolean;
   desktop?: Rgb;
   /** White page areas, viewport pixels. */
   pages?: Rect[];
@@ -233,6 +237,10 @@ export class SimDesktop implements TargetBackend {
   onCapture: ((n: number) => void) | null = null;
   /** The relative report (counted while a button is down) that throws. */
   failRelativeWhileDown: number | null = null;
+  /** Called before every button event is applied; may throw to fail it. */
+  onButton: ((b: PointerButton, down: boolean) => void) | null = null;
+  /** Overrides the caret's blink: true shows it, false hides it, null blinks with its period. */
+  caretVisible: boolean | null = null;
   shape: Shape;
   drawn: NonNullable<SimOptions['drawn']>;
   accel: Accel;
@@ -253,6 +261,9 @@ export class SimDesktop implements TargetBackend {
   private lastFrame: RawFrame | null = null;
   /** The remote side reports the position from the start (an RFB PointerPos at connect). */
   private reportedSeq = 1;
+  /** Reported positions as they were produced, for a delayed report (reportDelayMs). */
+  private reports: { t: number; at: Point; seq: number }[] = [];
+  private captured = false;
   private readonly rand: () => number;
 
   constructor(opts: SimOptions = {}, clock = new VirtualClock()) {
@@ -272,6 +283,7 @@ export class SimDesktop implements TargetBackend {
     this.rand = mulberry32(opts.seed ?? 1);
     this.state = { state: 'disconnected', since: clock.now() };
     this.history.push({ t: clock.now(), x: this.x, y: this.y });
+    this.reports.push({ t: -Infinity, at: { x: start.x - v.x, y: start.y - v.y }, seq: this.reportedSeq });
     this.buildBackground();
     for (const c of opts.controls ?? []) this.hover.set(c, [{ t: -Infinity, on: false }]);
     this.noteHover();
@@ -279,7 +291,7 @@ export class SimDesktop implements TargetBackend {
     const screen: ScreenFacet = {
       fidelity: opts.lossy ? 'lossy' : 'lossless',
       latencyHintMs: opts.latencyHintMs ?? 30,
-      size: () => this.size(),
+      size: () => (opts.sizeUnknownUntilCapture && !this.captured ? null : this.size()),
       capture: async (req, signal) => this.capture(req.maxAgeMs, signal),
     };
     const hints = opts.hints ?? { maxDelta: 127, minIntervalMs: 4, cruiseDelta: 24 };
@@ -292,7 +304,7 @@ export class SimDesktop implements TargetBackend {
       scroll: async (by) => { this.advance(); this.record('scroll', { dy: by.dy }); },
       scrollAxes: 'vertical',
       cursorVisibility: () => this.visibility(),
-      ...(opts.reportPosition ? { reportedPosition: () => ({ at: this.viewportHotspot(), seq: this.reportedSeq }) } : {}),
+      ...(opts.reportPosition ? { reportedPosition: () => this.reported() } : {}),
     };
     this.facets = { screen, pointer };
   }
@@ -306,6 +318,11 @@ export class SimDesktop implements TargetBackend {
     this.state = { state: 'disconnected', since: this.clock.now() };
   }
   session(): SessionState { return this.state; }
+  /** The connection drops (the runtime reconnects on its next acquire). */
+  drop(): void {
+    this.state = { state: 'disconnected', since: this.clock.now() };
+    this.emit('disconnected', { error: { code: 'SESSION_LOST', situation: 'sim: the connection dropped', retryable: true } });
+  }
   async probe(): Promise<BackendProbe> { return { reachable: true }; }
   on<E extends keyof BackendEvents>(event: E, listener: (payload: BackendEvents[E]) => void): Unsubscribe {
     let set = this.listeners.get(event);
@@ -369,6 +386,25 @@ export class SimDesktop implements TargetBackend {
     this.y = p.y;
     this.history.push({ t: this.clock.now(), x: this.x, y: this.y });
     this.noteHover();
+    if (this.opts.reportPosition) this.noteReport();
+  }
+
+  /** A position report for the state now: the sequence number moves on with every change. */
+  private noteReport(): void {
+    this.reportedSeq++;
+    this.reports.push({ t: this.clock.now(), at: this.viewportHotspot(), seq: this.reportedSeq });
+    if (this.reports.length > 4000) this.reports.splice(0, 2000);
+  }
+
+  /** The newest report that has arrived by now (reportDelayMs after it was produced). */
+  private reported(): { at: Point; seq: number } {
+    const delay = this.opts.reportDelayMs ?? 0;
+    const now = this.clock.now();
+    for (let i = this.reports.length - 1; i >= 0; i--) {
+      const r = this.reports[i]!;
+      if (r.t + delay <= now) return { at: { ...r.at }, seq: r.seq };
+    }
+    return { at: this.reports[0]?.at ?? this.viewportHotspot(), seq: 1 };
   }
 
   /** A person moves the cursor to `to` (desktop coordinates) at virtual time `at`. */
@@ -423,7 +459,7 @@ export class SimDesktop implements TargetBackend {
       this.history.push({ t: now, x: this.x, y: this.y });
       if (this.history.length > 4000) this.history.splice(0, 2000);
       this.noteHover();
-      this.reportedSeq++;
+      if (this.opts.reportPosition) this.noteReport();
     }
     this.dirtySinceCapture = true;
     this.record('rel', { dx: by.dx, dy: by.dy });
@@ -431,6 +467,7 @@ export class SimDesktop implements TargetBackend {
 
   private async button(b: PointerButton, down: boolean): Promise<void> {
     if (this.state.state !== 'connected') throw err('SESSION_LOST', 'sim: not connected', { input: 'not_sent' });
+    this.onButton?.(b, down);
     this.advance();
     const bit = BIT[b] ?? 0;
     this.mask = down ? this.mask | bit : this.mask & ~bit;
@@ -529,7 +566,7 @@ export class SimDesktop implements TargetBackend {
       if (!on) return;
       for (let y = at.y; y < Math.min(h, at.y + bh); y++) for (let x = at.x; x < Math.min(w, at.x + bw); x++) { const o = (y * w + x) * 4; data[o] = 0; data[o + 1] = 0; data[o + 2] = 0; }
     };
-    if (this.opts.caret) blocks(this.opts.caret.at, 2, 16, Math.floor(t / this.opts.caret.periodMs) % 2 === 0);
+    if (this.opts.caret) blocks(this.opts.caret.at, 2, 16, this.caretVisible ?? Math.floor(t / this.opts.caret.periodMs) % 2 === 0);
     if (this.opts.clock) {
       const s = Math.floor(t / 1000);
       for (let d = 0; d < 4; d++) {
@@ -559,6 +596,7 @@ export class SimDesktop implements TargetBackend {
     if (signal.aborted) throw signal.reason;
     if (this.state.state !== 'connected') throw err('SESSION_LOST', 'sim: not connected', { input: 'not_sent' });
     this.onCapture?.(++this.captures);
+    this.captured = true;
     this.advance();
     const now = this.clock.now();
     this.record('capture');

@@ -8,6 +8,8 @@ import { boxOf, changedMask, connectedComponents, inComponent, pixelsOf, type Co
 /** A pixel changed when the sum of its absolute channel differences exceeds this (§5.3). */
 export const DIFF_LOSSLESS = 24;
 export const DIFF_LOSSY = 60;
+/** On a lossy picture, changed components smaller than this are encoder noise and ignored. */
+export const LOSSY_SPECKLE_PX = 3;
 /** A cursor candidate has at least this many changed pixels... */
 export const MIN_CURSOR_PIXELS = 12;
 /** ...and a box at most this large on each side. Larger changes are screen content. */
@@ -69,39 +71,57 @@ export interface JogContext {
   fidelity: 'lossless' | 'lossy';
   /** Configured hotspot offset (pointer.hotspot). */
   hotspot?: Point;
-  /** Fine-gain samples so far; arrival evidence needs two. */
+  /** Fine-gain samples so far; a one-jog arrival needs two. */
   fineSamples: number;
   fineSpread: number;
-  /** A slam pinned the hotspot exactly here: arrival evidence then needs no gain. */
-  restHint?: Point;
+  /**
+   * Arrival evidence must be corroborated by a second jog of another length (recovery, an unknown
+   * position): the far end alone is then reported as `arrivals` candidates, never as a fix.
+   */
+  corroborate?: boolean;
   /** Analyse only this rectangle first (the neighbourhood of `expected`). */
   window?: Rect;
 }
 
+/** A candidate seen at the jog's far end only, whose rest position needs a second jog (§5.3). */
+export interface ArrivalCandidate { hotspot: Hotspot; box: Rect }
+
 export type JogEvidence =
   | { kind: 'paired'; rest: Point; hotspot: Hotspot; travel: Delta; box: Rect }
   | { kind: 'arrival'; rest: Point; hotspot: Hotspot; extrapolationPx: number; box: Rect; travel: Delta | null }
+  /** Far ends only, without a gain to extrapolate the rest from (or one that must be corroborated). */
+  | { kind: 'arrivals'; list: ArrivalCandidate[] }
   /** C differs from A where the cursor was: something else moved it during the jog. */
   | { kind: 'disturbed' }
-  /** The cursor was swallowed by a larger change (an animation, a hover highlight). */
+  /** The cursor was swallowed by a larger change (an animation, a hover highlight), or the scene is too busy. */
   | { kind: 'animation' }
-  /** One candidate only: the two cursor images did not separate. */
+  /**
+   * The jog was too short to tell, while the fine gain has no sample: one candidate whose two images did
+   * not separate, or a far end still cut by the viewport edge. The next jog is longer.
+   */
   | { kind: 'merged' }
   | { kind: 'left-viewport' }
   | { kind: 'nothing' }
   /** A frame that is not evidence of the state after the action, or a resize in between. */
   | { kind: 'stale' };
 
+/** More cursor candidates than this in one diff: a busy scene, treated as an animation. */
+export const MAX_CURSOR_CANDIDATES = 64;
+/** At most this many correlations per analysis; beyond it the scene is treated as an animation. */
+export const MAX_CORRELATIONS = 128;
+/** A large change within this many pixels of a footprint counts as touching it. */
+const TOUCH_PX = 4;
+/** The resting neighbourhood checked between A and C: the footprint grown by this much. */
+const REST_MARGIN_PX = 8;
+
 interface Cand { c: Component; box: Rect; px: Int32Array; labels: Labelled }
+type Polarity = 'arrival' | 'departure' | 'mixed';
 
 /** The jog fix's frame analysis (§5.3). Never accepts a frame that is not 'refreshed' as evidence. */
 export function analyseJog(f: JogFrames, ctx: JogContext): JogEvidence {
-  const { a, b, c } = f;
-  if (a.freshness !== 'refreshed' || b.freshness !== 'refreshed' || c.freshness !== 'refreshed') return { kind: 'stale' };
-  if (a.epoch !== b.epoch || b.epoch !== c.epoch || a.width !== b.width || a.height !== b.height || b.width !== c.width || b.height !== c.height) {
-    return { kind: 'stale' };
-  }
-  const full: Rect = { x: 0, y: 0, width: a.width, height: a.height };
+  const bad = frameMismatch(f);
+  if (bad) return bad;
+  const full: Rect = { x: 0, y: 0, width: f.a.width, height: f.a.height };
   if (ctx.window) {
     const w = clip(ctx.window, full);
     if (w && (w.width < full.width || w.height < full.height)) {
@@ -113,12 +133,40 @@ export function analyseJog(f: JogFrames, ctx: JogContext): JogEvidence {
   return analyseRegion(f, ctx, full, full) ?? { kind: 'nothing' };
 }
 
+function frameMismatch(f: JogFrames): JogEvidence | null {
+  const { a, b, c } = f;
+  if (a.freshness !== 'refreshed' || b.freshness !== 'refreshed' || c.freshness !== 'refreshed') return { kind: 'stale' };
+  if (a.epoch !== b.epoch || b.epoch !== c.epoch || a.width !== b.width || a.height !== b.height || b.width !== c.width || b.height !== c.height) {
+    return { kind: 'stale' };
+  }
+  return null;
+}
+
+interface Scene { ab: Labelled; cursorish: Cand[]; large: Component[]; thr: number }
+
+function scene(f: JogFrames, ctx: JogContext, region: Rect): Scene | 'busy' {
+  const thr = ctx.fidelity === 'lossless' ? DIFF_LOSSLESS : DIFF_LOSSY;
+  const ab = connectedComponents(changedMask(f.a, f.b, region, thr), region, undefined, ctx.fidelity === 'lossless' ? 1 : LOSSY_SPECKLE_PX);
+  if (ab.chaotic) return 'busy';
+  const cursorish: Cand[] = [];
+  const large: Component[] = [];
+  for (const k of ab.components) {
+    const box = boxOf(k);
+    if (box.width > MAX_CURSOR_BOX || box.height > MAX_CURSOR_BOX) large.push(k);
+    else if (k.count >= MIN_CURSOR_PIXELS) cursorish.push({ c: k, box, px: new Int32Array(0), labels: ab });
+  }
+  if (cursorish.length > MAX_CURSOR_CANDIDATES) return 'busy';
+  for (const k of cursorish) k.px = pixelsOf(ab, k.c);
+  return { ab, cursorish, large, thr };
+}
+
 /** null: a component touches the border of a partial window; the whole frame must be analysed. */
 function analyseRegion(f: JogFrames, ctx: JogContext, region: Rect, full: Rect): JogEvidence | null {
   const { a, b, c } = f;
-  const thr = ctx.fidelity === 'lossless' ? DIFF_LOSSLESS : DIFF_LOSSY;
+  const sc = scene(f, ctx, region);
+  if (sc === 'busy') return { kind: 'animation' };
+  const { ab, cursorish, large, thr } = sc;
   const corrMax = ctx.fidelity === 'lossless' ? CORR_LOSSLESS : CORR_LOSSY;
-  const ab = connectedComponents(changedMask(a, b, region, thr), region);
   const partial = region.width < full.width || region.height < full.height;
   if (partial) {
     for (const k of ab.components) {
@@ -128,24 +176,22 @@ function analyseRegion(f: JogFrames, ctx: JogContext, region: Rect, full: Rect):
       if (touches) return null;
     }
   }
-  const cursorish: Cand[] = [];
-  const large: Component[] = [];
-  for (const k of ab.components) {
-    const box = boxOf(k);
-    if (box.width > MAX_CURSOR_BOX || box.height > MAX_CURSOR_BOX) large.push(k);
-    else if (k.count >= MIN_CURSOR_PIXELS) cursorish.push({ c: k, box, px: pixelsOf(ab, k), labels: ab });
-  }
   const dir = ctx.expectedTravel ?? { dx: ctx.jog.dx, dy: ctx.jog.dy };
   const travelLen = ctx.expectedTravel ? Math.hypot(ctx.expectedTravel.dx, ctx.expectedTravel.dy) : null;
 
-  // 1. Pairs: departure c1 in A, arrival c2 in B, offset along the jog, correlated.
+  // 1. Pairs: departure c1 in A, arrival c2 in B, offset along the jog, correlated. Candidates are
+  // sorted by x, so a pair further apart than the jog can travel is never looked at.
   let best: { c1: Cand; c2: Cand; d: Delta; score: number } | null = null;
   const uncorrelated: { c1: Cand; c2: Cand }[] = [];
-  for (const c1 of cursorish) {
-    for (const c2 of cursorish) {
-      if (c1 === c2) continue;
+  const byX = [...cursorish].sort((p, q) => p.box.x - q.box.x);
+  const reach = travelLen !== null ? PAIR_MAX_RATIO * travelLen + MAX_CURSOR_BOX : Infinity;
+  let correlations = 0;
+  for (const c1 of byX) {
+    for (const c2 of byX) {
+      if (c1 === c2 || Math.abs(c2.box.x - c1.box.x) > reach || Math.abs(c2.box.y - c1.box.y) > reach) continue;
       const off = boxOffset(c1.box, c2.box, full);
       if (!alongJog(off, dir, travelLen)) continue;
+      if (++correlations > MAX_CORRELATIONS) return { kind: 'animation' };
       const corr = correlate(a, b, c1, c2, off);
       if (corr && corr.score <= corrMax && corr.unique) {
         const better = !best || corr.score < best.score
@@ -169,67 +215,221 @@ function analyseRegion(f: JogFrames, ctx: JogContext, region: Rect, full: Rect):
   }
 
   // 2. Arrival: a candidate that is in B where the jog should put it, and gone again in C.
-  const arrival = findArrival(f, ctx, cursorish, uncorrelated, thr, full, dir, travelLen);
+  const arrival = findArrival(f, ctx, sc, uncorrelated, full);
   if (arrival) return arrival;
 
   // 3. Swallowed by a larger change at the expected place (or anywhere, when the place is unknown).
-  const near = (k: Component, p: Point, r: number) => p.x >= k.x0 - r && p.x <= k.x1 + r && p.y >= k.y0 - r && p.y <= k.y1 + r;
   if (large.length) {
     const e = ctx.expected;
     const far = e && ctx.expectedTravel ? { x: e.x + ctx.expectedTravel.dx, y: e.y + ctx.expectedTravel.dy } : null;
     if (!e || large.some((k) => near(k, e, ctx.searchRadius) || (far !== null && near(k, far, ctx.searchRadius)))) return { kind: 'animation' };
   }
 
-  // 4. Left the viewport: only possible when the position was unknown. A candidate near the edge the jog
-  // points to that is back in C: the cursor was there in A and outside the picture in B.
-  if (!ctx.expected && !ctx.restHint) {
-    const reach = (travelLen ?? 96) + MAX_CURSOR_BOX;
+  // 4. Too short, while the fine gain has no sample: one candidate whose two images overlap (its pixels
+  // are cursor in A at some places and in B at others, and C shows the rest as A did), or far ends that
+  // the viewport edge still cuts (a cursor resting in a corner, one pixel of it visible).
+  if (ctx.fineSamples === 0 && uncorrelated.length === 0) {
+    if (cursorish.length === 1) {
+      const k = cursorish[0]!;
+      if (sameOn(a, c, k.px, thr) && polarity(k, a, b, thr) === 'mixed') return { kind: 'merged' };
+    }
+    const cutArrival = cursorish.some((k) => clipped(k.box, full) && sameOn(a, c, k.px, thr) && !sameOn(b, c, k.px, thr) && polarity(k, a, b, thr) === 'arrival');
+    if (cutArrival) return { kind: 'merged' };
+  }
+
+  // 5. Left the viewport: only possible when the position was unknown. A departure (cursor in A, the
+  // background in B) near the edge the jog points to that is back in C.
+  if (!ctx.expected) {
+    const edgeReach = (travelLen ?? 96) + MAX_CURSOR_BOX;
     for (const k of cursorish) {
       if (!sameOn(a, c, k.px, thr) || sameOn(b, c, k.px, thr)) continue;
-      if (nearEdge(k.box, ctx.jog, full, reach, +1)) return { kind: 'left-viewport' };
+      if (polarity(k, a, b, thr) !== 'departure') continue;
+      if (nearEdge(k.box, ctx.jog, full, edgeReach, +1)) return { kind: 'left-viewport' };
     }
   }
 
-  if (cursorish.length === 1 && ctx.fineSamples === 0 && uncorrelated.length === 0) return { kind: 'merged' };
   return { kind: 'nothing' };
 }
 
-function findArrival(f: JogFrames, ctx: JogContext, cursorish: Cand[], uncorrelated: { c1: Cand; c2: Cand }[], thr: number, full: Rect, dir: Delta, travelLen: number | null): JogEvidence | null {
+/**
+ * Arrival evidence (§5.3): a candidate that is the far end of the jog, positively. It is never the
+ * departure end of a pair, never shows the background in B (polarity), and it is explained: the shape
+ * changed during the jog (an uncorrelated pair), a large change covers the rest position (the hover
+ * highlight under the resting cursor swallowed the departure), or the rest position's footprint is cut
+ * by the viewport edge behind the jog. A large change at the far end of the candidate (as if it were the
+ * departure) rejects it: the arrival was swallowed there, and the animation retry takes over. C must show
+ * the resting neighbourhood as A did, or something moved the cursor meanwhile.
+ *
+ * Without two fine-gain samples (or when ctx.corroborate asks for it) no rest position is extrapolated:
+ * candidates with arrival polarity are returned for a second jog (`arrivals`).
+ */
+function findArrival(f: JogFrames, ctx: JogContext, sc: Scene, uncorrelated: { c1: Cand; c2: Cand }[], full: Rect): JogEvidence | null {
   const { a, b, c } = f;
+  const { thr, large, ab } = sc;
+  const departures = new Set(uncorrelated.map((u) => u.c1));
+  const shapeChanged = new Set(uncorrelated.map((u) => u.c2));
+  const measured = ctx.fineSamples >= 2 && ctx.expectedTravel !== null && !ctx.corroborate;
+  const list: ArrivalCandidate[] = [];
   let best: { ev: JogEvidence; score: number } | null = null;
-  for (const k of cursorish) {
+  let disturbed = false;
+  for (const k of sc.cursorish) {
     // Whole, so the footprint is the cursor's (the jog's far end is inside the picture by construction).
     if (clipped(k.box, full)) continue;
+    if (departures.has(k)) continue;
     // Present in B, gone in C, and C as A.
     if (!sameOn(a, c, k.px, thr) || sameOn(b, c, k.px, thr)) continue;
-    const shapeChanged = uncorrelated.some((u) => u.c2 === k);
-    let hs = inferHotspot(footprint(k), ctx.hotspot);
-    if (shapeChanged && !ctx.hotspot) hs = { ...hs, shape: 'unknown', uncertaintyPx: 6 };
-    if (ctx.restHint) {
-      const off = { dx: hs.at.x - ctx.restHint.x, dy: hs.at.y - ctx.restHint.y };
-      if (!alongJog(off, dir, travelLen)) continue;
-      const score = travelLen ? Math.abs(Math.hypot(off.dx, off.dy) - travelLen) : 0;
-      const ev: JogEvidence = { kind: 'arrival', rest: { ...ctx.restHint }, hotspot: { at: { ...ctx.restHint }, shape: hs.shape, uncertaintyPx: 1 }, extrapolationPx: 0, box: k.box, travel: off };
-      if (!best || score < best.score) best = { ev, score };
+    const pol = polarity(k, a, b, thr);
+    if (pol === 'departure') continue;
+    const changed = shapeChanged.has(k);
+    const hs = inferHotspot(footprint(k), ctx.hotspot);
+    if (!measured) {
+      if (pol === 'arrival' || changed) list.push({ hotspot: hs, box: k.box });
       continue;
     }
-    if (ctx.fineSamples < 2 || !ctx.expectedTravel) continue;
-    const t = ctx.expectedTravel;
+    const t = ctx.expectedTravel!;
     const rest = { x: hs.at.x - t.dx, y: hs.at.y - t.dy };
-    const extrapolationPx = Math.max(1, Math.hypot(t.dx, t.dy) * ctx.fineSpread);
-    let score: number;
+    let score = 0;
     if (ctx.expected) {
       score = dist(rest, ctx.expected);
       if (score > ctx.searchRadius) continue;
-    } else {
-      // Unknown position: only a cursor that came in from outside, over the edge opposite to the jog.
-      if (!nearEdge(k.box, ctx.jog, full, (travelLen ?? 96) + MAX_CURSOR_BOX, -1)) continue;
-      score = 0;
     }
-    const ev: JogEvidence = { kind: 'arrival', rest, hotspot: { ...hs, at: rest }, extrapolationPx, box: k.box, travel: null };
+    const why = changed ? 'shape' : justifyRest(k.box, t, ctx.jog, large, full);
+    if (!why) continue;
+    if (!restUnchanged(f, ab, thr, k.box, t, large, full)) { disturbed = true; continue; }
+    // The resting shape was not seen when the departure was hidden or changed shape: its hotspot rule
+    // cannot be the far end's.
+    const unseen = (why === 'shape' || why === 'hover') && !ctx.hotspot;
+    const hotspot: Hotspot = unseen ? { at: rest, shape: 'unknown', uncertaintyPx: 6 } : { ...hs, at: rest };
+    const extrapolationPx = Math.max(1, Math.hypot(t.dx, t.dy) * ctx.fineSpread);
+    const ev: JogEvidence = { kind: 'arrival', rest, hotspot, extrapolationPx, box: k.box, travel: null };
     if (!best || score < best.score) best = { ev, score };
   }
-  return best?.ev ?? null;
+  if (best) return best.ev;
+  if (disturbed) return { kind: 'disturbed' };
+  return list.length ? { kind: 'arrivals', list } : null;
+}
+
+/**
+ * Whether a far-end footprint is explained as an arrival from `rest = far - travel` (see findArrival),
+ * for a two-jog arrival whose travel was measured by the two far ends. Recomputes the A-B diff.
+ * 'disturbed': C does not show the resting neighbourhood as A did.
+ */
+export function confirmArrival(f: JogFrames, ctx: JogContext, box: Rect, travel: Delta): 'hover' | 'edge' | 'disturbed' | null {
+  if (frameMismatch(f)) return null;
+  const full: Rect = { x: 0, y: 0, width: f.a.width, height: f.a.height };
+  const sc = scene(f, ctx, full);
+  if (sc === 'busy') return null;
+  const why = justifyRest(box, travel, ctx.jog, sc.large, full);
+  if (!why) return null;
+  return restUnchanged(f, sc.ab, sc.thr, box, travel, sc.large, full) ? why : 'disturbed';
+}
+
+/** 'hover' or 'edge' when the departure end is explained away (findArrival), null when it is not. */
+function justifyRest(box: Rect, t: Delta, jog: Delta, large: Component[], full: Rect): 'hover' | 'edge' | null {
+  const ahead = shift(box, t.dx, t.dy);
+  if (large.some((L) => touches(L, ahead))) return null;
+  const rest = shift(box, -t.dx, -t.dy);
+  if (large.some((L) => touches(L, rest))) return 'hover';
+  const sx = Math.sign(jog.dx);
+  const sy = Math.sign(jog.dy);
+  const cut = (sx > 0 && rest.x <= 0) || (sx < 0 && rest.x + rest.width >= full.width)
+    || (sy > 0 && rest.y <= 0) || (sy < 0 && rest.y + rest.height >= full.height);
+  return cut ? 'edge' : null;
+}
+
+/**
+ * C shows the resting neighbourhood (the footprint moved back, grown, and any large change touching it)
+ * as A did, or on its way back to it: a hover highlight that fades in again is not finished in C, but C
+ * is then much closer to A than B was. A cursor taken away before C leaves C as far from A as B.
+ */
+function restUnchanged(f: JogFrames, ab: Labelled, thr: number, box: Rect, t: Delta, large: Component[], full: Rect): boolean {
+  const restBox = shift(box, -t.dx, -t.dy);
+  const around = clip({ x: restBox.x - REST_MARGIN_PX, y: restBox.y - REST_MARGIN_PX, width: restBox.width + 2 * REST_MARGIN_PX, height: restBox.height + 2 * REST_MARGIN_PX }, full);
+  if (around && !sameOnRect(f.a, f.c, around, thr) && !returning(f, rectPixels(around))) return false;
+  for (const L of large) {
+    if (!touches(L, restBox)) continue;
+    const px = pixelsOf(ab, L);
+    if (!sameOn(f.a, f.c, px, thr) && !returning(f, px)) return false;
+  }
+  return true;
+}
+
+/** Whether C is back at least half way from B to A on these pixels (summed channel differences). */
+function returning(f: JogFrames, px: Int32Array): boolean {
+  let ab = 0;
+  let ac = 0;
+  for (let i = 0; i < px.length; i += 2) {
+    const o = (px[i + 1]! * f.a.width + px[i]!) * 4;
+    ab += diff(f.a, o, f.b, o);
+    ac += diff(f.a, o, f.c, o);
+  }
+  return ab > 0 && ac <= 0.5 * ab;
+}
+
+function rectPixels(r: Rect): Int32Array {
+  const out = new Int32Array(r.width * r.height * 2);
+  let n = 0;
+  for (let y = r.y; y < r.y + r.height; y++) for (let x = r.x; x < r.x + r.width; x++) { out[n++] = x; out[n++] = y; }
+  return out;
+}
+
+/**
+ * Which frame shows the background on a candidate's pixels: 'arrival' when A does (the cursor is in B),
+ * 'departure' when B does, 'mixed' when neither (two overlapping images, or a textured background). The
+ * background of a pixel is the nearer pixel just outside the candidate's box on its row (on its column
+ * when the box spans the row), taken from A: outside the candidate A and B agree.
+ */
+function polarity(k: Cand, a: RawFrame, b: RawFrame, thr: number): Polarity {
+  const { box } = k;
+  const w = a.width;
+  const h = a.height;
+  let n = 0;
+  let aBg = 0;
+  let bBg = 0;
+  for (let i = 0; i < k.px.length; i += 2) {
+    const x = k.px[i]!;
+    const y = k.px[i + 1]!;
+    const left = box.x - 1;
+    const right = box.x + box.width;
+    let bx: number;
+    let by = y;
+    if (left >= 0 && (right >= w || x - left <= right - x)) bx = left;
+    else if (right < w) bx = right;
+    else {
+      bx = x;
+      const top = box.y - 1;
+      const bottom = box.y + box.height;
+      if (top >= 0 && (bottom >= h || y - top <= bottom - y)) by = top;
+      else if (bottom < h) by = bottom;
+      else continue;
+    }
+    const o = (y * w + x) * 4;
+    const q = (by * w + bx) * 4;
+    n++;
+    if (diff(a, o, a, q) <= thr) aBg++;
+    if (diff(b, o, a, q) <= thr) bBg++;
+  }
+  if (n === 0) return 'mixed';
+  if (aBg >= 0.6 * n && bBg <= 0.25 * n) return 'arrival';
+  if (bBg >= 0.6 * n && aBg <= 0.25 * n) return 'departure';
+  return 'mixed';
+}
+
+function diff(p: RawFrame, o: number, q: RawFrame, r: number): number {
+  return Math.abs(p.data[o]! - q.data[r]!) + Math.abs(p.data[o + 1]! - q.data[r + 1]!) + Math.abs(p.data[o + 2]! - q.data[r + 2]!);
+}
+
+function shift(r: Rect, dx: number, dy: number): Rect {
+  return { x: Math.round(r.x + dx), y: Math.round(r.y + dy), width: r.width, height: r.height };
+}
+
+/** Whether a component's box comes within TOUCH_PX of a rectangle. */
+function touches(k: Component, r: Rect): boolean {
+  return k.x0 <= r.x + r.width - 1 + TOUCH_PX && k.x1 >= r.x - TOUCH_PX && k.y0 <= r.y + r.height - 1 + TOUCH_PX && k.y1 >= r.y - TOUCH_PX;
+}
+
+function near(k: Component, p: Point, r: number): boolean {
+  return p.x >= k.x0 - r && p.x <= k.x1 + r && p.y >= k.y0 - r && p.y <= k.y1 + r;
 }
 
 /** Whether a box lies within `reach` of the viewport edge in the jog's direction (sign +1) or against it (-1). */
@@ -306,6 +506,18 @@ function sameOn(p: RawFrame, q: RawFrame, px: Int32Array, thr: number): boolean 
     if (d > thr) diff++;
   }
   return diff <= Math.max(1, Math.floor(n * 0.03));
+}
+
+/** sameOn over every pixel of a rectangle. */
+function sameOnRect(p: RawFrame, q: RawFrame, r: Rect, thr: number): boolean {
+  let diffs = 0;
+  for (let y = r.y; y < r.y + r.height; y++) {
+    for (let x = r.x; x < r.x + r.width; x++) {
+      const o = (y * p.width + x) * 4;
+      if (diff(p, o, q, o) > thr) diffs++;
+    }
+  }
+  return diffs <= Math.max(1, Math.floor(r.width * r.height * 0.03));
 }
 
 function footprint(k: Cand): Footprint {

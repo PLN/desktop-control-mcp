@@ -122,6 +122,8 @@ export class TargetRuntimeImpl implements TargetHandle {
       unreleased,
       live: () => this.liveCtl.signal,
       cleared,
+      pendingButtons: () => [...this.cleanupRecord].filter((id) => id.startsWith('button ')),
+      layoutRev: () => this.layoutRev_,
       capture: (req, signal) => this.frames.raw(req, signal),
       fidelity: () => backend.facets.screen?.fidelity ?? 'lossless',
       settleMs: () => this.config.pointer.settleMs ?? backend.facets.screen?.latencyHintMs ?? 50,
@@ -300,6 +302,7 @@ export class TargetRuntimeImpl implements TargetHandle {
       try {
         await this.sendRelease(id, signal);
         this.cleanupRecord.delete(id);
+        if (id.startsWith('button ')) this.pointer.clearReleaseOwed(id);
         released.push(id);
       } catch (e) {
         if (id.startsWith('button ')) this.pointer.noteReleaseOwed(id);
@@ -321,6 +324,7 @@ export class TargetRuntimeImpl implements TargetHandle {
       }
       try {
         await this.sendRelease(id, signal);
+        if (id.startsWith('button ')) this.pointer.clearReleaseOwed(id);
         result.released.push(id);
       } catch (e) {
         if (this.backend.session().state !== 'connected') {

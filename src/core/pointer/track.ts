@@ -61,6 +61,17 @@ export class GainBook {
     this.p[profile].y.samples = 0;
   }
 
+  /**
+   * An explicit calibration: the profile is measured again from nothing. The old value stays as the
+   * planning estimate (measured() still returns it) until the first new sample replaces it outright.
+   */
+  restart(profile: GainProfile): void {
+    for (const a of ['x', 'y'] as const) {
+      this.p[profile][a].samples = 0;
+      this.p[profile][a].history = [];
+    }
+  }
+
   /** A resize, reconnect or mode change: gains are kept, their count clamped to 1 (§5.4). */
   clampSamples(): void {
     for (const k of ['cruise', 'fine'] as const) {
