@@ -78,9 +78,19 @@ export class ClipboardServiceImpl implements ClipboardService {
  * meanwhile (§4.3): input tools on the target fail fast with TARGET_BUSY, keep-awake skips its turn,
  * screenshots and status still work.
  */
-async function locked<T>(lock: TargetLock, holder: string, fn: () => Promise<T>): Promise<T> {
+/** How long a management operation waits for an input call admitted before its lock to finish. */
+export const SETTLE_INPUT_MS = 10_000;
+
+/** The InputGate as the management services see it: wait for the input call in flight, if any. */
+export interface InFlightInput {
+  settle(maxWaitMs: number, signal?: AbortSignal): Promise<void>;
+}
+
+async function locked<T>(lock: TargetLock, gate: InFlightInput, holder: string, signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
   const release = lock.acquire(holder);
   try {
+    // An input call admitted before the lock is still writing: the mutation goes out after it.
+    await gate.settle(SETTLE_INPUT_MS, signal);
     return await fn();
   } finally {
     release();
@@ -88,7 +98,14 @@ async function locked<T>(lock: TargetLock, holder: string, fn: () => Promise<T>)
 }
 
 export class PowerServiceImpl implements PowerService {
-  constructor(private readonly target: string, private readonly facet: () => PowerFacet | undefined, private readonly lock: TargetLock) {}
+  constructor(
+    private readonly target: string,
+    private readonly facet: () => PowerFacet | undefined,
+    private readonly lock: TargetLock,
+    private readonly gate: InFlightInput,
+    /** After every perform, whatever its outcome: cached connection state is about the old power state. */
+    private readonly onPerformed: () => void = () => {},
+  ) {}
   actions(): readonly PowerAction[] { return this.facet()?.actions ?? []; }
   budgetMs(action: PowerAction): number { return this.facet()?.budgetMs(action) ?? 60_000; }
   state(signal: AbortSignal): Promise<PowerReading> { return this.require().state(signal); }
@@ -102,7 +119,11 @@ export class PowerServiceImpl implements PowerService {
   async perform(action: PowerAction, signal: AbortSignal): Promise<PowerReading> {
     this.check(action);
     const f = this.require();
-    return locked(this.lock, `desktop_power ${action}`, () => f.perform(action, signal));
+    try {
+      return await locked(this.lock, this.gate, `desktop_power ${action}`, signal, () => f.perform(action, signal));
+    } finally {
+      this.onPerformed();
+    }
   }
   private require(): PowerFacet {
     const f = this.facet();
@@ -112,12 +133,12 @@ export class PowerServiceImpl implements PowerService {
 }
 
 export class MediaServiceImpl implements MediaService {
-  constructor(private readonly target: string, private readonly facet: () => MediaFacet | undefined, private readonly lock: TargetLock) {}
+  constructor(private readonly target: string, private readonly facet: () => MediaFacet | undefined, private readonly lock: TargetLock, private readonly gate: InFlightInput) {}
   list(signal: AbortSignal): Promise<readonly MediaImage[]> { return this.require().list(signal); }
   state(signal: AbortSignal): Promise<MediaState> { return this.require().state(signal); }
   async mount(imageId: string, opts: { mode?: 'cdrom' | 'flash'; readOnly?: boolean }, signal: AbortSignal): Promise<MediaState> {
     const f = this.require();
-    return locked(this.lock, 'desktop_media_mount', async () => {
+    return locked(this.lock, this.gate, 'desktop_media_mount', signal, async () => {
       // Only an id the list call returned reaches the remote configuration: nothing typed by a
       // caller is passed on unchecked (§8.2.4).
       const images = await f.list(signal);
@@ -129,7 +150,7 @@ export class MediaServiceImpl implements MediaService {
   }
   eject(signal: AbortSignal): Promise<MediaState> {
     const f = this.require();
-    return locked(this.lock, 'desktop_media_eject', () => f.eject(signal));
+    return locked(this.lock, this.gate, 'desktop_media_eject', signal, () => f.eject(signal));
   }
   private require(): MediaFacet {
     const f = this.facet();

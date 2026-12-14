@@ -127,8 +127,9 @@ export async function rfbHandshake(reader: StreamReader, opts: HandshakeOptions)
 
 /**
  * VeNCrypt (rfbproto): the server announces its version, the client answers 0.2, the server acks with
- * 0, lists its subtypes as u32, the client picks Plain (256), the server accepts with 1. Then u32
- * lengths and the bytes of user name and password. The SecurityResult follows as for every type.
+ * 0, lists its subtypes as u32, the client picks Plain (256) and sends at once u32 lengths and the
+ * bytes of user name and password (no acceptance byte: that one belongs to the TLS subtypes). The
+ * SecurityResult follows as for every type.
  */
 async function veNCryptPlain(reader: StreamReader, creds: () => { username: string; password: string }, offered: number[], signal?: AbortSignal): Promise<void> {
   const stream = reader.stream;
@@ -152,10 +153,8 @@ async function veNCryptPlain(reader: StreamReader, creds: () => { username: stri
   const pick = new Uint8Array(4);
   new DataView(pick.buffer).setUint32(0, VeNCryptSubtype.Plain);
   await stream.write(pick);
-  const accepted = await reader.u8(signal);
-  if (accepted !== 1) {
-    throw new RfbError('AUTH_FAILED', 'security_mismatch', 'the VNC server did not accept the VeNCrypt Plain subtype', { offered, vencryptSubtypes: subtypes, phase: 'security' });
-  }
+  // VeNCrypt 0.2: the one-byte acceptance after the subtype exists only for the TLS and X.509
+  // subtypes (the TLS handshake starts after it). Plain goes straight on to the credentials.
   const { username, password } = creds();
   const user = new TextEncoder().encode(username);
   const pass = new TextEncoder().encode(password);

@@ -8,6 +8,8 @@ import { ALL_GATES } from './arm.js';
 import { toControlError } from './errors.js';
 import type { TargetRuntimeImpl } from './target-runtime.js';
 
+const MANAGEMENT_REFUSED: ReadonlySet<string> = new Set(['AUTH_FAILED', 'TLS_VERIFY_FAILED', 'TLS_PIN_MISMATCH']);
+
 export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signal: AbortSignal, clock: Clock): Promise<TargetStatus> {
   const probe = await rt.probe(signal);
   const facets = rt.backend.facets;
@@ -29,10 +31,13 @@ export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signa
   const armed = Object.fromEntries(ALL_GATES.map((g) => [g, rt.armed(g, session)])) as Record<Gate, boolean>;
   const held = rt.gate.held().map((h) => ({ ...h, releasesInMs: Math.max(0, Math.round(rt.config.heldInputMaxMs - (now - h.ownerSeenAt))) }));
   const leds = facets.keyboard?.leds?.() ?? null;
-  // Power and media are read-only management-API reads; a failure is shown, not thrown (§4.4).
+  // Power and media are read-only management-API reads; a failure is shown, not thrown (§4.4). When
+  // the probe already says the management side is unreachable or refuses this server, they are not
+  // asked again: the same failure twice more is no information.
+  const management = probe.reachable && !(probe.error && MANAGEMENT_REFUSED.has(probe.error.code));
   const [power, media] = await Promise.all([
-    facets.power ? facets.power.state(signal).catch((e: unknown): { unavailable: string } => ({ unavailable: toControlError(e).body.situation })) : undefined,
-    facets.media ? facets.media.state(signal).catch((e: unknown): { error: string } => ({ error: toControlError(e).body.situation })) : undefined,
+    facets.power && management ? facets.power.state(signal).catch((e: unknown): { unavailable: string } => ({ unavailable: toControlError(e).body.situation })) : undefined,
+    facets.media && management ? facets.media.state(signal).catch((e: unknown): { error: string } => ({ error: toControlError(e).body.situation })) : undefined,
   ]);
 
   const status: TargetStatus = {
@@ -50,6 +55,8 @@ export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signa
       cursor: facets.pointer?.cursorVisibility() ?? null,
       held,
       ...(leds ? { leds } : {}),
+      // §7.3: characters go through this layout, which must match the remote machine's.
+      ...(facets.keyboard?.textPath === 'layout' ? { keyboardLayout: rt.config.keyboardLayout } : {}),
     },
     pointerTrack: {
       position,

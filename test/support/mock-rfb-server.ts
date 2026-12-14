@@ -53,10 +53,12 @@ export interface MockRfbOptions {
   /** VeNCrypt Plain credentials the server accepts. */
   plain?: { username: string; password: string };
   /**
-   * QEMU mode: SetEncodings with -258, -257 or -261 is acknowledged in one update, as QEMU does.
-   * pointer is the guest's device mode; leds the LED bits (bit 0 scroll, bit 1 num, bit 2 caps).
+   * QEMU mode: SetEncodings with -308, -258, -257 or -261 is acknowledged as QEMU does, each in a
+   * FramebufferUpdate of its own, in that order. pointer is the guest's device mode; leds the LED bits
+   * (bit 0 scroll, bit 1 num, bit 2 caps). extendedKeys false: no -258 acknowledgement; pointerAck
+   * false: no -257 one. ackGapMs: a pause before each acknowledgement after the first.
    */
-  qemu?: { pointer: 'absolute' | 'relative'; leds?: number; extendedKeys?: boolean };
+  qemu?: { pointer: 'absolute' | 'relative'; leds?: number; extendedKeys?: boolean; pointerAck?: boolean; ackGapMs?: number };
 }
 
 const enc = {
@@ -413,8 +415,8 @@ export class MockRfbServer {
     if (v[0] !== 0 || v[1] !== 2) { sock.end(Buffer.from([1])); return false; }
     sock.write(Buffer.concat([Buffer.from([0, 1]), u32(256)]));
     const sub = (await rd.read(4)).readUInt32BE(0);
-    if (sub !== 256) { sock.end(Buffer.from([0])); return false; }
-    sock.write(Buffer.from([1]));
+    // Plain has no acceptance byte (only the TLS subtypes do): the credentials follow at once.
+    if (sub !== 256) { sock.end(); return false; }
     const lens = await rd.read(8);
     const username = (await rd.read(lens.readUInt32BE(0))).toString('utf8');
     const password = (await rd.read(lens.readUInt32BE(4))).toString('utf8');
@@ -449,12 +451,22 @@ export class MockRfbServer {
           this.record({ type: 'encodings', list: out });
           const q = this.opts.qemu;
           if (q) {
-            // QEMU acknowledges its pseudo-encodings right away, in one update.
+            // QEMU acknowledges its pseudo-encodings right away, each in an update of its own.
             const acks: MockRect[] = [];
+            if (out.includes(enc.ExtendedDesktopSize)) acks.push({ kind: 'eds', width: this.width, height: this.height, screens: this.screens });
             if (out.includes(enc.QemuExtendedKey) && q.extendedKeys !== false) acks.push({ kind: 'qemukeys' });
-            if (out.includes(enc.QemuPointerMotion)) acks.push({ kind: 'pointermode', mode: q.pointer });
+            if (out.includes(enc.QemuPointerMotion) && q.pointerAck !== false) acks.push({ kind: 'pointermode', mode: q.pointer });
             if (out.includes(enc.QemuLed)) acks.push({ kind: 'led', state: q.leds ?? 0 });
-            if (acks.length) await c.serial(async () => this.write(c, await this.buildUpdate(c, acks)));
+            const gap = q.ackGapMs ?? 0;
+            const send = async () => {
+              for (const [i, a] of acks.entries()) {
+                if (i > 0 && gap > 0) await new Promise((r) => setTimeout(r, gap));
+                if (c.sock.destroyed) return;
+                await c.serial(async () => this.write(c, await this.buildUpdate(c, [a])));
+              }
+            };
+            // As QEMU: the acknowledgements go out before the next client message is handled.
+            await send();
           }
           break;
         }

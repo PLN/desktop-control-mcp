@@ -43,6 +43,11 @@ export function parseTlsSpec(raw: unknown, label: string, allowPlain: boolean, a
       throw new ConfigError(`${label}.certFile: cannot read ${parsed.certFile}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`);
     }
     if (!pem.includes('-----BEGIN CERTIFICATE-----')) throw new ConfigError(`${label}.certFile: ${parsed.certFile} holds no PEM certificate`);
+    try {
+      spkiSha256(pem);
+    } catch (e) {
+      throw new ConfigError(`${label}.certFile: ${parsed.certFile} holds no readable certificate (${(e as Error).message})`);
+    }
     return { mode: 'pin', certFile: parsed.certFile, certPem: pem };
   }
   if (parsed.certFile !== undefined) throw new ConfigError(`${label}.certFile: only used with mode "pin"`);
@@ -78,7 +83,9 @@ export function createTlsDispatcher(tls: TlsSpec, opts: TlsDispatcherOptions = {
   switch (tls.mode) {
     case 'verify': {
       const extra = opts.ca === undefined ? [] : typeof opts.ca === 'string' ? [opts.ca] : [...opts.ca];
-      return new Agent({ connect: { rejectUnauthorized: true, ...(extra.length ? { ca: [...nodeTls.rootCertificates, ...extra] } : {}), ...timeout } });
+      const system = systemCertificates();
+      const ca = extra.length || system.length ? [...new Set([...defaultCertificates(), ...system, ...extra])] : null;
+      return new Agent({ connect: { rejectUnauthorized: true, ...(ca ? { ca } : {}), ...timeout } });
     }
     case 'pin': {
       if (!tls.certPem) throw new ConfigError(`tls: mode "pin" needs the pinned certificate (${tls.certFile ?? 'certFile'}); run the pin command first`);
@@ -102,6 +109,24 @@ export function createTlsDispatcher(tls: TlsSpec, opts: TlsDispatcherOptions = {
     case 'plain':
       throw new ConfigError('tls: mode "plain" has no TLS dispatcher');
   }
+}
+
+type CaGetter = (type: 'default' | 'system') => string[];
+
+/** The operating system's trust store, where this Node can read it (22.15 and later); else none. */
+function systemCertificates(): string[] {
+  const get = (nodeTls as unknown as { getCACertificates?: CaGetter }).getCACertificates;
+  if (typeof get !== 'function') return [];
+  try { return get('system'); } catch { return []; }
+}
+
+/** What Node trusts by default (bundled roots, plus NODE_EXTRA_CA_CERTS where this Node reports it). */
+function defaultCertificates(): string[] {
+  const get = (nodeTls as unknown as { getCACertificates?: CaGetter }).getCACertificates;
+  if (typeof get === 'function') {
+    try { return get('default'); } catch { /* fall through */ }
+  }
+  return [...nodeTls.rootCertificates];
 }
 
 /** OpenSSL and Node verification codes, by the cause they report (§12.2). */
@@ -143,12 +168,13 @@ function codesOf(e: unknown): { code: string; message: string }[] {
  */
 export function tlsError(e: unknown, mode: TlsSpec['mode'], target: string, details: Record<string, unknown> = {}): ControlError | null {
   for (const { code, message } of codesOf(e)) {
-    if (code === PIN_MISMATCH_CODE || (mode === 'pin' && code in VERIFY_CODES)) {
+    const cause = VERIFY_CODES[code];
+    // An expired (or not yet valid) certificate is that, in pin mode too: the key may well be the pinned one.
+    if (code === PIN_MISMATCH_CODE || (mode === 'pin' && cause !== undefined && cause !== 'expired')) {
       return err('TLS_PIN_MISMATCH', 'the server presented a certificate that is not the pinned one; it may have been replaced, or this is not the server you think', {
         target, retryable: false, details: { ...details, tlsCode: code, message },
       });
     }
-    const cause = VERIFY_CODES[code];
     if (cause) {
       const what = cause === 'expired' ? 'has expired or is not valid yet' : cause === 'hostname' ? 'does not name this host' : 'is not trusted by this system';
       return err('TLS_VERIFY_FAILED', `the server's certificate ${what}`, { target, cause, retryable: false, details: { ...details, tlsCode: code, message } });
@@ -163,6 +189,7 @@ export function tlsError(e: unknown, mode: TlsSpec['mode'], target: string, deta
  */
 export function fetchTlsCertificate(host: string, port: number, timeoutMs: number, signal?: AbortSignal): Promise<PeerCertificate> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(err('TIMEOUT', 'fetching the certificate was cancelled', { cause: 'deadline' })); return; }
     const socket = nodeTls.connect({ host, port, rejectUnauthorized: false, ...(net.isIP(host) ? {} : { servername: host }) });
     let done = false;
     const finish = (fn: () => void) => {
@@ -170,6 +197,8 @@ export function fetchTlsCertificate(host: string, port: number, timeoutMs: numbe
       done = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      // An 'error' after destroy() must not become an uncaught exception.
+      socket.on('error', () => {});
       socket.destroy();
       fn();
     };
@@ -179,7 +208,13 @@ export function fetchTlsCertificate(host: string, port: number, timeoutMs: numbe
     socket.once('secureConnect', () => {
       const peer = socket.getPeerCertificate(false);
       if (!peer?.raw) { finish(() => reject(err('PROTOCOL_ERROR', `${host}:${port} presented no certificate`, { cause: 'bad_frame' }))); return; }
-      const x = new crypto.X509Certificate(peer.raw);
+      let x: crypto.X509Certificate;
+      try {
+        x = new crypto.X509Certificate(peer.raw);
+      } catch (e) {
+        finish(() => reject(err('PROTOCOL_ERROR', `${host}:${port} presented a certificate that cannot be parsed: ${(e as Error).message}`, { cause: 'bad_frame' })));
+        return;
+      }
       finish(() => resolve({
         pem: x.toString(),
         sha256: x.fingerprint256,

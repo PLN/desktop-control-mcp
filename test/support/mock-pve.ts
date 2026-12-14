@@ -16,10 +16,12 @@ export interface MockVm {
   lock: string | null;
   name: string;
   config: Record<string, string>;
+  /** Changes PUT …/config staged instead of applied (a device that cannot be hot-plugged). */
+  pending: Record<string, string>;
 }
 export interface PowerPlan { exitstatus?: string; delayMs?: number }
 export interface Fault { method?: string; path: RegExp; status: number; message: string; once?: boolean }
-export interface MockPveCall { method: string; path: string; body: Record<string, string> }
+export interface MockPveCall { method: string; path: string; body: Record<string, string>; at: number }
 
 export interface MockPveOptions {
   rfb: MockRfbServer;
@@ -31,7 +33,7 @@ export interface MockPveOptions {
   /** false: an older PVE that rejects generate-password, so only the VeNCrypt path remains. */
   generatePassword?: boolean;
   /** Security types the console offers with a one-time password: VncAuth and VeNCrypt, or VncAuth only. */
-  withPassword?: 'vnc-vencrypt' | 'vnc';
+  withPassword?: 'vnc-vencrypt' | 'vnc' | 'vencrypt';
 }
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -51,6 +53,16 @@ export class MockPve {
   readonly powerPlan: Record<string, PowerPlan> = {};
   /** PUT …/config is answered 200 and not applied. */
   ignoreConfigPut = false;
+  /** PUT …/config is answered 200 and staged as pending, not applied: only GET without current=1 shows it. */
+  stageConfigPut = false;
+  /** The next vncwebsocket upgrade is refused with this status line ("403 permission denied - …"). */
+  rejectUpgrade: string | null = null;
+  /** The next vncwebsocket upgrade succeeds and is then closed by the server with this code and reason. */
+  closeAfterUpgrade: { code: number; reason: (issued: { ticket: string; password: string | null }) => string } | null = null;
+  /** Called after vncproxy issued a ticket, before it answers (tests make the console echo secrets). */
+  onIssue: ((issued: { ticket: string; password: string | null; user: string }) => void) | null = null;
+  /** Called before each REST request is answered. */
+  onCall: ((c: MockPveCall) => void) | null = null;
   /** Authorization headers of the WebSocket upgrades, and the tickets they carried. */
   readonly upgrades: { authorization: string | undefined; ticketOk: boolean }[] = [];
   /** Tickets and passwords issued by vncproxy. */
@@ -65,7 +77,8 @@ export class MockPve {
     this.vmid = opts.vmid ?? 104;
     this.vm = {
       node: opts.node ?? 'pve1', status: 'running', qmpstatus: 'running', lock: null, name: 'test-vm',
-      config: { name: 'test-vm', vga: 'std', ide2: 'none,media=cdrom', tablet: '1' },
+      config: { name: 'test-vm', vga: 'std', ide2: 'none,media=cdrom', tablet: '1', scsi0: 'local-lvm:vm-104-disk-0,size=32G' },
+      pending: {},
     };
     this.server = https.createServer({ cert: this.cert.cert, key: this.cert.key }, (req, res) => { void this.handle(req, res); });
     this.server.on('upgrade', (req, socket) => this.upgrade(req, socket));
@@ -104,7 +117,9 @@ export class MockPve {
     const body = Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString('utf8')));
     const path = url.pathname.replace(/^\/api2\/json/, '') + (url.search ? url.search : '');
     const method = req.method ?? 'GET';
-    this.calls.push({ method, path, body });
+    const call = { method, path, body, at: Date.now() };
+    this.calls.push(call);
+    this.onCall?.(call);
     const send = (status: number, data: unknown, message?: string, extra: Record<string, unknown> = {}) => {
       if (message) res.statusMessage = message;
       res.writeHead(status, { 'content-type': 'application/json' });
@@ -151,10 +166,24 @@ export class MockPve {
       send(200, { vmid: this.vmid, name: vm.name, status: vm.status, qmpstatus: vm.qmpstatus, ...(vm.lock ? { lock: vm.lock } : {}) });
       return;
     }
-    if (rest === '/config' && method === 'GET') { send(200, { ...vm.config }); return; }
+    if (rest === '/config' && method === 'GET') {
+      // Without current=1 PVE shows pending changes as if applied.
+      const current = url.searchParams.get('current') === '1';
+      send(200, { ...vm.config, ...(current ? {} : vm.pending), digest: this.digest() });
+      return;
+    }
     if (rest === '/config' && method === 'PUT') {
       if (vm.lock) { send(500, null, `VM is locked (${vm.lock})`); return; }
-      if (!this.ignoreConfigPut) Object.assign(vm.config, body);
+      const { digest, ...changes } = body;
+      if (digest !== undefined && digest !== this.digest()) { send(500, null, 'detected modified configuration - file changed by other user? Try again.'); return; }
+      for (const [k, v] of Object.entries(changes)) {
+        if (k === 'ide2' || /^(ide|sata|scsi)\d+$/.test(k)) {
+          const volume = v.split(',')[0]!;
+          if (volume !== 'none' && !this.isos.some((i) => i.volid === volume)) { send(500, null, `volume '${volume}' does not exist`); return; }
+        }
+      }
+      if (this.stageConfigPut) Object.assign(vm.pending, changes);
+      else if (!this.ignoreConfigPut) Object.assign(vm.config, changes);
       send(200, null);
       return;
     }
@@ -177,6 +206,7 @@ export class MockPve {
         rfb.opts.security = 'vencrypt';
       }
       rfb.opts.plain = { username: user, password: ticket };
+      this.onIssue?.({ ticket, password, user });
       send(200, { port: String(5900 + this.seq % 100), ticket, user, cert: '', ...(password ? { password } : {}) });
       return;
     }
@@ -195,6 +225,11 @@ export class MockPve {
       return;
     }
     send(501, null, `Method '${method} ${p}' not implemented`);
+  }
+
+  /** PVE's config digest: changes whenever the configuration does. */
+  digest(): string {
+    return crypto.createHash('sha1').update(JSON.stringify([this.vm.config, this.vm.pending])).digest('hex');
   }
 
   private apply(action: string): void {
@@ -219,12 +254,23 @@ export class MockPve {
     const ticketOk = this.issued.some((i) => i.ticket === ticket);
     this.upgrades.push({ authorization: req.headers.authorization, ticketOk });
     const reject = (status: string) => { socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); };
+    if (this.rejectUpgrade) { const r = this.rejectUpgrade; this.rejectUpgrade = null; reject(r); return; }
     if (req.headers.authorization !== `PVEAPIToken=${this.opts.tokenId}=${this.opts.tokenSecret}`) { reject('401 authentication failure'); return; }
     if (!/\/nodes\/[^/]+\/qemu\/\d+\/vncwebsocket$/.test(url.pathname) || !ticketOk) { reject('403 permission denied - invalid vncticket'); return; }
     const protocols = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((s) => s.trim());
     if (!protocols.includes('binary')) { reject('400 no binary subprotocol'); return; }
     const accept = crypto.createHash('sha1').update(String(req.headers['sec-websocket-key']) + WS_GUID).digest('base64');
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: binary\r\n\r\n`);
+    if (this.closeAfterUpgrade) {
+      const c = this.closeAfterUpgrade;
+      this.closeAfterUpgrade = null;
+      const issued = this.issued.find((i) => i.ticket === ticket)!;
+      const reason = Buffer.from(c.reason(issued), 'utf8');
+      const code = Buffer.alloc(2);
+      code.writeUInt16BE(c.code);
+      socket.end(frame(0x8, Buffer.concat([code, reason])));
+      return;
+    }
     const tcp = net.connect(this.opts.rfb.port, '127.0.0.1');
     this.sockets.add(tcp);
     tcp.on('close', () => { this.sockets.delete(tcp); if (!socket.destroyed) { socket.write(frame(0x8, Buffer.from([0x03, 0xe8]))); socket.end(); } });

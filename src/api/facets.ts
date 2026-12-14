@@ -207,9 +207,10 @@ export interface SignalFacet {
   /**
    * A condition of the remote machine that makes input pointless or doubtful right now, as the backend
    * last read it ("the VM is paused: the picture is frozen and input has no effect"); null when none.
-   * Input results carry it as a warning (§8.2.1).
+   * Input results carry it as a warning (§8.2.1). A backend may read the state again first; it keeps
+   * that short and bounded, since the input result waits for it.
    */
-  inputWarning?(): string | null;
+  inputWarning?(): string | null | Promise<string | null>;
 }
 
 /* ---- displays ----------------------------------------------------------------------------- */

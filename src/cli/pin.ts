@@ -1,6 +1,7 @@
 // `pin <target>` (§10.3): fetch the certificate the target presents, once and unchecked, print what
 // identifies it, and write the PEM to the target's certFile atomically. Trust on first use: the
 // operator compares the fingerprint out of band before relying on it.
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { BackendPlugin } from '../api/backend.js';
@@ -57,19 +58,22 @@ function readIfExists(file: string): string | null {
     return fs.readFileSync(file, 'utf8');
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw e;
+    throw new ConfigError(`pin: cannot read ${file}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`);
   }
 }
 
 /** A temporary file in the same directory, then a rename: a reader sees the old PEM or the new one. */
 function writeAtomic(file: string, text: string): void {
   const dir = path.dirname(path.resolve(file));
-  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${Date.now()}.tmp`);
+  const tmp = path.join(dir, `.${path.basename(file)}.${crypto.randomBytes(8).toString('hex')}.tmp`);
+  let created = false;
   try {
     fs.writeFileSync(tmp, text, { mode: 0o644, flag: 'wx' });
+    created = true;
     fs.renameSync(tmp, file);
   } catch (e) {
-    try { fs.unlinkSync(tmp); } catch { /* not created */ }
+    // Only a file this call created is removed: with 'wx', a failure to create leaves someone else's alone.
+    if (created) { try { fs.unlinkSync(tmp); } catch { /* gone already */ } }
     throw new ConfigError(`pin: cannot write ${file}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`);
   }
 }

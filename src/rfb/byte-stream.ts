@@ -3,7 +3,12 @@
 export interface ByteStream {
   /** Exactly n bytes, or a rejection when the stream ends first. */
   read(n: number, signal?: AbortSignal): Promise<Uint8Array>;
-  write(data: Uint8Array): Promise<void>;
+  /**
+   * Resolves once the data has left this process's own buffers (handed to the socket). signal: the
+   * caller stops waiting for that; data already queued may still go out, so the rejection is not an
+   * abort (§4.2: such input counts as possibly sent).
+   */
+  write(data: Uint8Array, signal?: AbortSignal): Promise<void>;
   /**
    * graceful: flush pending writes and end the stream in an orderly way (deliberate disconnects);
    * otherwise tear it down at once.

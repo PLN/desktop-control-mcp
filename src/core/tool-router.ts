@@ -139,7 +139,8 @@ export class ToolRouterImpl implements ToolRouter {
           release?.();
           inputDone();
         }
-        result = withInputWarning(result, runtime.backend.facets.signal?.inputWarning?.() ?? null);
+        const facet = runtime.backend.facets.signal;
+        result = withInputWarning(result, await (async () => (await facet?.inputWarning?.()) ?? null)().catch(() => null));
       } else {
         const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, signal: callSignal, log: this.o.log };
         result = await tool.run(parsed, call);

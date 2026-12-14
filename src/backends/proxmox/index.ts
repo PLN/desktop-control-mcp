@@ -18,19 +18,26 @@ import { err, isControlError, override, type ControlError } from '../../core/err
 import { KEY_TABLE } from '../../core/keys/tables.js';
 import { createTlsDispatcher, fetchTlsCertificate, tlsError } from '../../core/tls.js';
 import { RfbConnection, type RfbPointerMode } from '../../rfb/connection.js';
-import { isRfbError } from '../../rfb/errors.js';
+import { isRfbError, RfbError } from '../../rfb/errors.js';
 import { Encoding } from '../../rfb/messages.js';
 import { WebSocketOpenError, WebSocketStream } from '../../rfb/ws-stream.js';
 import { parseProxmoxConfig, type ProxmoxConfig } from './config.js';
-import { powerReading, PveClient, type VmStatus } from './pve-client.js';
+import { isVmMissing, parsePveProperty, powerReading, PveClient, type VmStatus, type VncProxyTicket } from './pve-client.js';
 
 /** Ticket and one-time password are short-lived; they leave the redactor after this long at most (§10.2). */
 const TICKET_REDACT_MS = 10 * 60_000;
+/**
+ * After the connection that used them is gone, ticket and password stay in the redactor this much
+ * longer: error mapping, the closed event and the router's scrub of the result run after the close.
+ */
+const REDACT_GRACE_MS = 5_000;
 const WS_OPEN_TIMEOUT_MS = 10_000;
-/** QEMU acknowledges its pseudo-encodings in the first update; how long connect() waits for it. */
+/** QEMU acknowledges each pseudo-encoding in an update of its own; how long connect() waits for them. */
 const QEMU_ACK_WAIT_MS = 2_000;
-/** Input refreshes the cached VM state in the background when it is older than this (§8.2.1). */
+/** Input refreshes the cached VM state when it is older than this (§8.2.1)... */
 const VM_STATE_MAX_AGE_MS = 5_000;
+/** ...and waits this long at most for the fresh state before it answers. */
+const VM_REFRESH_WAIT_MS = 1_500;
 /** Relative mode: a zero delta. Button-only and wheel events are sent exactly here (§8.2.3, V10). */
 const REL_CENTRE = 0x7fff;
 const RELATIVE_HINTS = { maxDelta: 127, minIntervalMs: 4, cruiseDelta: 24 } as const;
@@ -75,6 +82,8 @@ export class ProxmoxTargetBackend implements TargetBackend {
   private deliberateClose = false;
   private readonly endpoint: string;
   private redactions: Unsubscribe[] = [];
+  /** Aborted at shutdown: background reads of the VM state stop with it. */
+  private readonly lifeCtl = new AbortController();
   /** The VM's configured keyboard layout (PVE `keyboard`): QEMU translates keysyms through it. */
   private vmKeyboard: string | null = null;
   private vm: { status: VmStatus; at: number } | null = null;
@@ -85,6 +94,8 @@ export class ProxmoxTargetBackend implements TargetBackend {
   // pointer
   private mask = 0;
   private lastPos: Point | null = null;
+  /** Absolute mode, a button held: where its release goes when lastPos was lost (resize, mode switch). */
+  private releasePos: Point | null = null;
 
   constructor(private readonly cfg: ProxmoxConfig, private readonly host: BackendHost) {
     this.state = { state: 'disconnected', since: host.clock.now() };
@@ -131,7 +142,7 @@ export class ProxmoxTargetBackend implements TargetBackend {
       perform: (a, signal) => this.perform(a, signal),
     };
     const media: MediaFacet | undefined = cfg.isoStorage ? {
-      list: (signal) => this.client.isoList(cfg.isoStorage!, signal),
+      list: (signal) => this.mediaList(signal),
       state: (signal) => this.mediaState(signal),
       mount: (id, opts, signal) => this.mount(id, opts, signal),
       eject: (signal) => this.eject(signal),
@@ -150,7 +161,7 @@ export class ProxmoxTargetBackend implements TargetBackend {
     const parts = [conn.describe(), `node ${this.client.currentNode ?? '?'}`];
     parts.push(conn.qemuExtendedKeys ? 'QEMU extended key events' : 'plain key events (the server did not announce QEMU extended key events; Shift is sent by this client)');
     if (this.vmKeyboard) parts.push(`the VM sets keyboard "${this.vmKeyboard}": QEMU translates keysyms through that layout, so firmware-level typing depends on it`);
-    parts.push(`pointer ${conn.pointerMode ?? 'absolute'}`);
+    parts.push(`pointer ${conn.pointerMode ?? 'mode not announced yet'}`);
     return parts.join(', ');
   }
 
@@ -165,6 +176,8 @@ export class ProxmoxTargetBackend implements TargetBackend {
   private async doConnect(signal: AbortSignal): Promise<void> {
     this.setState('connecting');
     let stream: WebSocketStream | null = null;
+    let conn: RfbConnection | null = null;
+    let upgradeTicket: VncProxyTicket | null = null;
     let phase = 'api';
     try {
       const status = await this.client.status(signal);
@@ -172,16 +185,18 @@ export class ProxmoxTargetBackend implements TargetBackend {
       const reading = powerReading(status);
       if (reading.state === 'off') throw this.hostOff(reading);
       const config = await this.client.config(signal, 'console');
-      if (typeof config.vga === 'string' && /^serial/.test(config.vga)) {
+      const vgaType = typeof config.vga === 'string' ? parsePveProperty(config.vga, 'type').type ?? '' : '';
+      if (/^serial\d+$/.test(vgaType)) {
         throw err('CAPABILITY_UNAVAILABLE', 'this VM\'s display is a serial terminal; its console speaks a terminal protocol, not RFB', {
           target: this.host.target, cause: 'serial_console', retryable: false, details: { vga: config.vga },
         });
       }
       this.vmKeyboard = typeof config.keyboard === 'string' && config.keyboard ? config.keyboard : null;
       const ticket = await this.client.vncproxy(signal);
-      this.forgetRedactions();
+      this.releaseRedactions();
       this.redactions.push(this.host.redactor.add(ticket.ticket, { ttlMs: TICKET_REDACT_MS }));
       if (ticket.password) this.redactions.push(this.host.redactor.add(ticket.password, { ttlMs: TICKET_REDACT_MS }));
+      upgradeTicket = ticket;
       phase = 'connect';
       stream = await WebSocketStream.connect(this.client.websocketUrl(ticket), {
         headers: { authorization: this.client.authHeader },
@@ -193,10 +208,13 @@ export class ProxmoxTargetBackend implements TargetBackend {
       });
       phase = 'handshake';
       const password = ticket.password;
-      const conn = await RfbConnection.open({
+      conn = await RfbConnection.open({
         stream,
         // Step 6: the ticket is never a VncAuth password; VncAuth only with the one-time password.
-        ...(password ? { password: () => password } : { plain: () => ({ username: ticket.user, password: ticket.ticket }) }),
+        // With one, VncAuth is preferred and VeNCrypt Plain (user and ticket, inside verified TLS)
+        // remains for a console that offers only type 19.
+        ...(password ? { password: () => password } : {}),
+        plain: () => ({ username: ticket.user, password: ticket.ticket }),
         shared: true,
         encodings: PROXMOX_ENCODINGS,
         latencyHintMs: this.cfg.frameLatencyMs,
@@ -207,13 +225,19 @@ export class ProxmoxTargetBackend implements TargetBackend {
         signal,
       });
       stream = null;
-      await conn.whenFirstUpdate(QEMU_ACK_WAIT_MS);
+      phase = 'qemu';
+      await conn.whenQemuReady(QEMU_ACK_WAIT_MS, signal);
+      if (signal.aborted) throw signal.reason ?? new Error('aborted');
+      if (conn.isClosed) throw new RfbError('SESSION_LOST', 'closed', 'the console connection closed while it was being set up');
       this.attach(conn);
     } catch (e) {
+      conn?.close();
       stream?.close();
-      this.forgetRedactions();
       this.setState('disconnected');
-      throw await this.mapConnectError(e, phase, signal);
+      // Ticket and password stay redacted while the error is mapped, logged and returned.
+      const mapped = await this.mapConnectError(e, phase, signal, upgradeTicket);
+      this.releaseRedactions();
+      throw mapped;
     }
   }
 
@@ -222,16 +246,25 @@ export class ProxmoxTargetBackend implements TargetBackend {
     this.deliberateClose = false;
     this.mask = 0;
     this.lastPos = null;
+    this.releasePos = null;
     this.lastEpoch = conn.epoch;
     this.flushOwedUps(conn);
     conn.on('resize', ({ width, height, epoch }) => {
       this.lastEpoch = epoch;
+      if (this.mask !== 0) {
+        const p = this.lastPos ?? this.releasePos;
+        if (p) this.releasePos = { x: Math.min(p.x, width - 1), y: Math.min(p.y, height - 1) };
+      }
       this.lastPos = null;
       this.emit('resize', { size: { width, height }, epoch });
     });
     conn.on('screens', () => this.emit('displays', { layout: this.layout() }));
     conn.on('pointerMode', ({ mode }) => {
       // The guest switched devices (drivers loading at boot): the last position means nothing now.
+      // A button still held is released somewhere on the new device rather than never.
+      if (this.mask !== 0 && mode === 'absolute') {
+        this.releasePos = this.lastPos ?? { x: Math.floor(conn.width / 2), y: Math.floor(conn.height / 2) };
+      }
       this.lastPos = null;
       this.host.log.info('proxmox pointer mode changed', { target: this.host.target, mode });
       this.emit('pointerMode', modeState(mode));
@@ -249,11 +282,13 @@ export class ProxmoxTargetBackend implements TargetBackend {
     this.conn = null;
     this.mask = 0;
     this.lastPos = null;
-    this.forgetRedactions();
+    this.releasePos = null;
     this.setState('disconnected');
     const deliberate = this.deliberateClose;
     this.deliberateClose = false;
     this.emit('disconnected', deliberate || !error ? {} : { error: this.mapError(error, 'session').body });
+    // After the event: its listeners log the error, which may quote the ticket.
+    this.releaseRedactions();
   }
 
   async disconnect(reason: DisconnectReason): Promise<void> {
@@ -262,8 +297,11 @@ export class ProxmoxTargetBackend implements TargetBackend {
       this.deliberateClose = true;
       conn.close();
     }
-    this.forgetRedactions();
-    if (reason === 'shutdown') await this.dispatcher.close().catch(() => {});
+    this.releaseRedactions();
+    if (reason === 'shutdown') {
+      this.lifeCtl.abort();
+      await this.dispatcher.close().catch(() => {});
+    }
   }
 
   /**
@@ -308,10 +346,13 @@ export class ProxmoxTargetBackend implements TargetBackend {
     this.vm = { status, at: this.host.clock.now() };
   }
 
-  /** A paused VM or a management lock, as last read; refreshed in the background when old. */
-  private inputWarning(): string | null {
+  /**
+   * A paused VM or a management lock. A state older than VM_STATE_MAX_AGE_MS is read again first, for
+   * at most VM_REFRESH_WAIT_MS, so the warning belongs to this call and not the one before.
+   */
+  private async inputWarning(): Promise<string | null> {
+    if (!this.vm || this.host.clock.now() - this.vm.at > VM_STATE_MAX_AGE_MS) await this.refreshVm(VM_REFRESH_WAIT_MS);
     const vm = this.vm;
-    if (!vm || this.host.clock.now() - vm.at > VM_STATE_MAX_AGE_MS) this.refreshVm();
     if (!vm) return null;
     const r = powerReading(vm.status);
     const out: string[] = [];
@@ -320,11 +361,20 @@ export class ProxmoxTargetBackend implements TargetBackend {
     return out.length ? out.join('; ') : null;
   }
 
-  private refreshVm(): void {
-    if (this.vmRefresh) return;
-    this.vmRefresh = this.client.status(AbortSignal.timeout(10_000))
+  /** One status read at a time; resolves when it is done or after waitMs, whichever comes first. */
+  private refreshVm(waitMs: number): Promise<void> {
+    if (this.lifeCtl.signal.aborted) return Promise.resolve();
+    this.vmRefresh ??= this.client.status(AbortSignal.any([AbortSignal.timeout(10_000), this.lifeCtl.signal]))
       .then((s) => this.noteVm(s), () => {})
       .finally(() => { this.vmRefresh = null; });
+    const refresh = this.vmRefresh;
+    return new Promise<void>((resolve) => {
+      const done = () => { clearTimeout(timer); this.lifeCtl.signal.removeEventListener('abort', done); resolve(); };
+      const timer = setTimeout(done, waitMs);
+      timer.unref();
+      this.lifeCtl.signal.addEventListener('abort', done, { once: true });
+      void refresh.then(done);
+    });
   }
 
   private hostOff(reading: PowerReading): ControlError {
@@ -349,7 +399,12 @@ export class ProxmoxTargetBackend implements TargetBackend {
     const deadline = this.host.clock.now() + budget - 1000;
     const upid = await this.client.startPower(action, budget, signal);
     this.host.log.info('proxmox power action started', { target: this.host.target, action, upid });
-    const task = await this.client.waitTask(upid, deadline, signal);
+    let task: Awaited<ReturnType<PveClient['waitTask']>>;
+    try {
+      task = await this.client.waitTask(upid, deadline, signal);
+    } catch (e) {
+      throw this.afterUpid(e, action, upid, budget, 'unknown', signal);
+    }
     if (!task) {
       throw err('POWER_FAILED', `the ${action} task was still running when its ${Math.round(budget / 1000)} s budget ran out`, {
         target: this.host.target, cause: 'timeout', retryable: false, details: { upid, budgetMs: budget }, next: [{ tool: 'desktop_status', args: { target: this.host.target } }],
@@ -362,10 +417,35 @@ export class ProxmoxTargetBackend implements TargetBackend {
         details: { upid, exitstatus: message, budgetMs: budget }, next: [{ tool: 'desktop_status', args: { target: this.host.target } }],
       });
     }
-    return this.powerState(signal);
+    try {
+      return await this.powerState(signal);
+    } catch (e) {
+      throw this.afterUpid(e, action, upid, budget, 'OK', signal);
+    }
+  }
+
+  /**
+   * A failure after PVE accepted the action: the task exists and may run on, so the call is never
+   * retryable, and the answer names the task and what is known of its end.
+   */
+  private afterUpid(e: unknown, action: PowerAction, upid: string, budgetMs: number, completion: 'unknown' | 'OK', signal: AbortSignal): ControlError {
+    const ce = this.mapError(e, 'power', signal);
+    const known = completion === 'OK' ? 'it completed, but the state afterwards could not be read' : 'whether it completed is unknown';
+    return override(ce, {
+      retryable: false,
+      situation: `${ce.body.situation} (PVE started the ${action} task ${upid}; ${known})`,
+      details: { upid, budgetMs, taskCompletion: completion },
+      next: [{ tool: 'desktop_status', args: { target: this.host.target } }],
+    });
   }
 
   /* ---- media ------------------------------------------------------------------------------ */
+
+  /** The images of the VM's current node: the node is looked up first, so a migration is followed. */
+  private async mediaList(signal: AbortSignal): Promise<MediaImage[]> {
+    const node = await this.client.vmNode(signal);
+    return this.client.isoList(this.cfg.isoStorage!, signal, node);
+  }
 
   private async mediaState(signal: AbortSignal): Promise<MediaState> {
     const config = await this.client.config(signal, 'media');
@@ -374,9 +454,8 @@ export class ProxmoxTargetBackend implements TargetBackend {
 
   private slotState(raw: unknown, names: readonly MediaImage[] | null): MediaState {
     const slot = this.cfg.cdromSlot;
-    if (typeof raw !== 'string' || !raw) return { slot, image: null, connected: false, mode: 'cdrom', readOnly: true };
-    const volume = raw.split(',')[0]!;
-    if (volume === 'none') return { slot, image: null, connected: false, mode: 'cdrom', readOnly: true };
+    const volume = slotVolume(raw);
+    if (volume === null) return { slot, image: null, connected: false, mode: 'cdrom', readOnly: true };
     const known = names?.find((m) => m.id === volume);
     const image: MediaImage = known ?? { id: volume, name: volume === 'cdrom' ? 'the host\'s physical drive' : volume.replace(/^[^:]*:(iso\/)?/, '') };
     return { slot, image, connected: true, mode: 'cdrom', readOnly: true };
@@ -397,21 +476,54 @@ export class ProxmoxTargetBackend implements TargetBackend {
     return this.applySlot('none', signal);
   }
 
-  /** PUT …/config, then the read-back that decides the answer (§8.2.4). */
+  /**
+   * PUT …/config, then the read-back that decides the answer (§8.2.4). The slot must be a CD-ROM drive
+   * (never a disk), the write carries the digest of the configuration it was checked against, and the
+   * volume is checked against the storage of the node the write goes to: after a migration, again.
+   */
   private async applySlot(volume: string, signal: AbortSignal): Promise<MediaState> {
     const slot = this.cfg.cdromSlot;
-    await this.client.setConfig({ [slot]: `${volume},media=cdrom` }, signal);
+    let images: MediaImage[] | null = null;
+    for (let attempt = 0; ; attempt++) {
+      const { config, digest, node } = await this.client.configAt(signal, 'media');
+      const current = config[slot];
+      if (typeof current === 'string' && current) {
+        const media = parsePveProperty(current, 'file').media;
+        if (media !== 'cdrom') {
+          throw err('MEDIA_FAILED', `${slot} of this VM is not a CD-ROM drive (it holds ${media ? `${media} ` : 'a disk '}${slotVolume(current) ?? ''}); it is never overwritten`, {
+            target: this.host.target, cause: 'slot_not_cdrom', retryable: false, details: { slot, found: current },
+          });
+        }
+      } else if (volume === 'none') {
+        return this.slotState(current, null);       // nothing to eject: the slot is not even configured
+      }
+      if (volume !== 'none' && this.cfg.isoStorage) {
+        images = await this.client.isoList(this.cfg.isoStorage, signal, node);
+        if (!images.some((i) => i.id === volume)) {
+          throw err('MEDIA_NOT_FOUND', `there is no image "${volume}" on node ${node}`, {
+            target: this.host.target, details: { node }, next: [{ tool: 'desktop_media_list', args: { target: this.host.target } }],
+          });
+        }
+      }
+      try {
+        await this.client.setConfigOn(node, { [slot]: `${volume},media=cdrom`, ...(digest ? { digest } : {}) }, signal);
+        break;
+      } catch (e) {
+        // The VM moved between the read and the write: check everything again on its new node.
+        if (attempt === 0 && isVmMissing(e)) continue;
+        throw e;
+      }
+    }
     const config = await this.client.config(signal, 'media');
     const raw = config[slot];
-    const found = typeof raw === 'string' && raw ? raw.split(',')[0]! : 'none';
+    const found = slotVolume(raw) ?? 'none';
     if (found !== volume) {
       throw err('MEDIA_FAILED', `PVE accepted the change of ${slot}, but reading the configuration back shows ${found === 'none' ? 'no image' : found}`, {
         target: this.host.target, cause: 'not_applied', retryable: false, details: { slot, expected: volume, found: raw ?? null },
         next: [{ tool: 'desktop_status', args: { target: this.host.target } }],
       });
     }
-    const images = volume === 'none' || !this.cfg.isoStorage ? null : await this.client.isoList(this.cfg.isoStorage, signal).catch(() => null);
-    return this.slotState(raw, images);
+    return this.slotState(raw, volume === 'none' ? null : images);
   }
 
   /* ---- screen and signal ------------------------------------------------------------------ */
@@ -500,8 +612,9 @@ export class ProxmoxTargetBackend implements TargetBackend {
       return;
     }
     const sent = this.down.get(stroke.code) ?? this.keysymFor(stroke.code);
-    this.down.delete(stroke.code);
+    // Still down until the key-up is written: a failed release is released again later.
     await this.writeInput(conn, signal, (s) => this.wire(conn, sent, false, s));
+    this.down.delete(stroke.code);
   }
 
   /**
@@ -516,7 +629,13 @@ export class ProxmoxTargetBackend implements TargetBackend {
     const down: { code: DomCode; sent: Sent }[] = [];
     let anySent = false;
     const press = async (code: DomCode, sent: Sent, isDown: boolean) => {
-      await this.writeInput(conn, signal, (s) => this.wire(conn, sent, isDown, s), anySent);
+      try {
+        await this.writeInput(conn, signal, (s) => this.wire(conn, sent, isDown, s), anySent);
+      } catch (e) {
+        // A key-down that may have arrived is released like one that did.
+        if (isDown && !(isControlError(e) && e.body.input === 'not_sent')) down.push({ code, sent });
+        throw e;
+      }
       anySent = true;
       if (isDown) down.push({ code, sent });
       else {
@@ -584,8 +703,15 @@ export class ProxmoxTargetBackend implements TargetBackend {
     return modeState(this.conn?.pointerMode ?? 'absolute');
   }
 
+  /** QEMU's pointer mode; refused while it has not been announced (sending either kind could be wrong). */
   private mode(conn: RfbConnection): RfbPointerMode {
-    return conn.pointerMode ?? 'absolute';
+    const m = conn.pointerMode;
+    if (m === null) {
+      throw err('TARGET_BUSY', 'QEMU has not announced yet whether the guest\'s pointing device is absolute or relative; nothing was sent', {
+        target: this.host.target, cause: 'pointer_mode_unknown', input: 'not_sent', retryable: true, retryAfterMs: 500,
+      });
+    }
+    return m;
   }
 
   private async moveAbsolute(to: Point, signal: AbortSignal): Promise<void> {
@@ -597,7 +723,10 @@ export class ProxmoxTargetBackend implements TargetBackend {
     const y = Math.min(Math.max(0, Math.round(to.y)), Math.max(0, conn.height - 1));
     const mask = this.mask;
     await this.writeInput(conn, signal, (s) => conn.pointerEvent(mask, x, y, s));
-    if (this.conn === conn) this.lastPos = { x, y };
+    if (this.conn === conn) {
+      this.lastPos = { x, y };
+      this.releasePos = null;
+    }
   }
 
   /** One relative report: 0x7FFF plus the delta on each axis (§8.2.3). */
@@ -612,10 +741,14 @@ export class ProxmoxTargetBackend implements TargetBackend {
     await this.writeInput(conn, signal, (s) => conn.pointerEvent(mask, REL_CENTRE + dx, REL_CENTRE + dy, s));
   }
 
-  /** Where a button or wheel event goes: the zero delta in relative mode, the known position in absolute mode. */
-  private eventPos(conn: RfbConnection): Point {
+  /**
+   * Where a button or wheel event goes: the zero delta in relative mode, the known position in absolute
+   * mode; a release may also go where a held button was last known (releasePos).
+   */
+  private eventPos(conn: RfbConnection, release = false): Point {
     if (this.mode(conn) === 'relative') return { x: REL_CENTRE, y: REL_CENTRE };
     if (this.lastPos) return this.lastPos;
+    if (release && this.releasePos) return this.releasePos;
     throw err('POINTER_POSITION_UNKNOWN', 'the pointer position is not known on this connection, and a button or wheel event needs one', {
       target: this.host.target, input: 'not_sent', next: [{ tool: 'desktop_mouse_move', args: { target: this.host.target }, why: 'move to an explicit point (x, y) first' }],
     });
@@ -626,21 +759,29 @@ export class ProxmoxTargetBackend implements TargetBackend {
     if (bit === undefined) throw err('INVALID_ARGUMENT', `RFB has no ${b} button`, { cause: 'button_unsupported', input: 'not_sent' });
     const conn = this.requireConn();
     const mask = down ? this.mask | bit : this.mask & ~bit;
+    const pos = this.eventPos(conn, !down);
     // A release is our intent from here on: no later event carries the bit, even if this one cannot go out.
     if (!down) this.mask = mask;
-    const pos = this.eventPos(conn);
     await this.writeInput(conn, signal, (s) => conn.pointerEvent(mask, pos.x, pos.y, s));
     if (down && this.conn === conn) this.mask = mask;
+    if (!down && mask === 0 && this.conn === conn) this.releasePos = null;
   }
 
   private async scroll(by: Delta, signal: AbortSignal): Promise<void> {
     if (by.dx !== 0) throw err('INVALID_ARGUMENT', 'this target scrolls vertically only', { cause: 'horizontal_scroll_unsupported', input: 'not_sent' });
     const conn = this.requireConn();
-    const pos = this.eventPos(conn);
+    this.eventPos(conn);                 // refused before anything is sent when there is no position
     const n = Math.abs(Math.round(by.dy));
     const bit = by.dy > 0 ? SCROLL_DOWN : SCROLL_UP;
     for (let sent = 0; sent < n; sent++) {
       if (signal.aborted) throw this.aborted(signal, sent > 0, `scrolling was cancelled after ${sent} detents`, { detentsSent: sent });
+      // Per detent: the guest may switch its pointing device between two of them.
+      let pos: Point;
+      try {
+        pos = this.eventPos(conn);
+      } catch (e) {
+        throw sent > 0 && isControlError(e) ? override(e, { input: 'sent', retryable: false, details: { detentsSent: sent } }) : e;
+      }
       await this.writeInput(conn, signal, (s) => conn.pointerEvent(this.mask | bit, pos.x, pos.y, s), sent > 0);
       await this.writeInput(conn, cleanupSignal(), (s) => conn.pointerEvent(this.mask, pos.x, pos.y, s), true);
     }
@@ -692,10 +833,12 @@ export class ProxmoxTargetBackend implements TargetBackend {
     return err('TIMEOUT', situation, { target: this.host.target, cause: 'deadline', input, retryable: !alreadySent, details });
   }
 
-  private async mapConnectError(e: unknown, phase: string, signal: AbortSignal): Promise<ControlError> {
+  private async mapConnectError(e: unknown, phase: string, signal: AbortSignal, ticket: VncProxyTicket | null): Promise<ControlError> {
     if (e instanceof WebSocketOpenError) {
       const tls = tlsError(e.origin, this.cfg.tls.mode, this.host.target, { endpoint: this.endpoint, phase });
       if (tls) return tls;
+      // PVE refused the upgrade (an expired ticket, a missing privilege): its answer, mapped like the API's.
+      if (e.httpStatus !== undefined && ticket) return override(this.client.upgradeError(ticket, e.httpStatus, e.httpStatusText), { details: { phase } });
     }
     const ce = this.mapError(e, phase, signal);
     if (ce.body.code === 'AUTH_FAILED' && ce.body.cause === 'security_mismatch') {
@@ -737,9 +880,16 @@ export class ProxmoxTargetBackend implements TargetBackend {
     return err('INTERNAL', 'the server failed while talking to the PVE console', { target, details: { ...details, message: this.host.redactor.scrub(message) } });
   }
 
-  private forgetRedactions(): void {
-    for (const off of this.redactions) off();
+  /**
+   * The ticket and password of a connection that is over leave the redactor after REDACT_GRACE_MS:
+   * what is still being mapped, logged or returned about it is scrubbed meanwhile.
+   */
+  private releaseRedactions(): void {
+    const offs = this.redactions;
     this.redactions = [];
+    if (!offs.length) return;
+    const timer = setTimeout(() => { for (const off of offs) off(); }, REDACT_GRACE_MS);
+    timer.unref();
   }
 
   private setState(state: SessionState['state']): void {
@@ -753,6 +903,13 @@ export class ProxmoxTargetBackend implements TargetBackend {
       try { (l as Listener<E>)(payload); } catch (e) { this.host.log.warn('backend event listener failed', { event, error: e }); }
     }
   }
+}
+
+/** The volume a drive property names (`local:iso/x.iso,media=cdrom`, `file=none,…`); null when empty. */
+function slotVolume(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  const file = parsePveProperty(raw, 'file').file;
+  return file && file !== 'none' ? file : null;
 }
 
 /** QEMU decides the mode; this server cannot switch it (§8.2.3). */

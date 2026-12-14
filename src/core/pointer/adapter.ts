@@ -7,7 +7,7 @@ import type { Session } from '../../api/frontend.js';
 import type { Delta, Point, Size } from '../../api/geometry.js';
 import type { CalibrationReport, MoveOutcome, MoveRequest, NudgeRequest, PointerAdapter, PointerTrack } from '../../api/services.js';
 import { cleanupSignal } from '../clock.js';
-import { err } from '../errors.js';
+import { err, isControlError, override, toControlError } from '../errors.js';
 import { notSent, partial, releaseFailed, unknownState } from '../keys/service.js';
 import type { InputGateImpl } from '../input-gate.js';
 import type { PointerConfig } from '../registry.js';
@@ -190,10 +190,28 @@ export class PointerAdapterImpl implements PointerAdapter {
     }
   }
 
-  async releaseAll(_signal: AbortSignal): Promise<readonly string[]> {
+  async releaseAll(signal: AbortSignal): Promise<readonly string[]> {
     const r = await this.host.gate.releaseNow((h) => h.id.startsWith('button '), 'desktop_release_all');
-    if (r.failed.length || r.recorded.length) throw releaseFailed(this.host.target, r.released, r.failed, r.recorded);
-    return r.released;
+    const released = [...r.released];
+    const failed = [...r.failed];
+    // Releases owed from before (a release that could not be sent, a reconnect, a pointer mode
+    // switch): no session holds them any more, but the target may.
+    const facet = this.host.pointer();
+    for (const id of [...this.owed]) {
+      if (released.includes(id) || failed.some((f) => f.id === id) || r.recorded.includes(id)) continue;
+      if (!facet) break;
+      try {
+        await facet.button(id.slice('button '.length) as PointerButton, false, AbortSignal.any([signal, cleanupSignal()]));
+        this.owed.delete(id);
+        this.host.cleared([id]);
+        released.push(id);
+      } catch (e) {
+        const ce = toControlError(e);
+        failed.push({ id, error: `${ce.body.code}${ce.body.cause ? `/${ce.body.cause}` : ''}: ${ce.body.situation}` });
+      }
+    }
+    if (failed.length || r.recorded.length) throw releaseFailed(this.host.target, released, failed, r.recorded);
+    return released;
   }
 
   /** Press at `from`, move to `to` in steps of at most 64 px, release in a finally block (§5.9). */
@@ -320,18 +338,30 @@ export class PointerAdapterImpl implements PointerAdapter {
     let rx = Math.round(by.dx);
     let ry = Math.round(by.dy);
     let next = this.host.clock.now();
-    while (rx !== 0 || ry !== 0) {
-      const dx = Math.max(-maxDelta, Math.min(maxDelta, rx));
-      const dy = Math.max(-maxDelta, Math.min(maxDelta, ry));
-      const wait = next - this.host.clock.now();
-      if (wait > 0) await this.host.clock.sleep(wait, signal);
-      await facet.moveRelative({ dx, dy }, signal);
-      next += minIntervalMs;
-      rx -= dx;
-      ry -= dy;
+    let delivered = 0;
+    try {
+      while (rx !== 0 || ry !== 0) {
+        const dx = Math.max(-maxDelta, Math.min(maxDelta, rx));
+        const dy = Math.max(-maxDelta, Math.min(maxDelta, ry));
+        const wait = next - this.host.clock.now();
+        if (wait > 0) await this.host.clock.sleep(wait, signal);
+        await facet.moveRelative({ dx, dy }, signal);
+        delivered++;
+        next += minIntervalMs;
+        rx -= dx;
+        ry -= dy;
+      }
+    } catch (e) {
+      // Reports already written moved the pointer: a failure part-way (a mode switch, a lost
+      // connection, a deadline) is never "not sent" and never retryable (§4.2).
+      const p = partial(e, delivered > 0);
+      throw delivered > 0 && isControlError(p) ? override(p, { details: { reportsSent: delivered } }) : p;
+    } finally {
+      if (delivered > 0) {
+        this.host.gate.noteInput('pointer');
+        this.trackState.set(null, 'unknown', this.host.clock.now(), this.host.generation(), this.host.epoch(), null);
+      }
     }
-    this.host.gate.noteInput('pointer');
-    this.trackState.set(null, 'unknown', this.host.clock.now(), this.host.generation(), this.host.epoch(), null);
     return { path: 'native-relative', position: null, confidence: 'unknown', notes: ['raw relative counts; the resulting position is not tracked before the relative pointer engine'] };
   }
 

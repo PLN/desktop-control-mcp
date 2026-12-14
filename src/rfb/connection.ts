@@ -116,7 +116,6 @@ export class RfbConnection {
   private qemuExtendedKeys_ = false;
   private pointerMode_: RfbPointerMode | null = null;
   private leds_: RfbLeds | null = null;
-  private updatesSeen = 0;
 
   private inMessage = false;
   private incrementalOutstanding = false;
@@ -212,21 +211,31 @@ export class RfbConnection {
   get leds(): RfbLeds | null { return this.leds_ ? { ...this.leds_ } : null; }
 
   /**
-   * Resolves true once the first FramebufferUpdate message of the connection has been read (QEMU
-   * acknowledges its pseudo-encodings in one), false after timeoutMs or when the connection ends.
+   * QEMU acknowledges each of its pseudo-encodings in a FramebufferUpdate of its own (-308, -258,
+   * -257, -261 arrive as separate messages). Resolves true once both the extended key event (-258)
+   * and the pointer mode (-257) were announced, or once the first update with pixels arrived (a QEMU
+   * that does not announce one of them has done so by then); false after timeoutMs, when the
+   * connection ends, or when the signal aborts.
    */
-  whenFirstUpdate(timeoutMs: number): Promise<boolean> {
-    if (this.updatesSeen > 0) return Promise.resolve(true);
-    if (this.closedError) return Promise.resolve(false);
+  whenQemuReady(timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+    const ready = () => this.qemuExtendedKeys_ && this.pointerMode_ !== null;
+    if (ready()) return Promise.resolve(true);
+    if (this.closedError || signal?.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
       let listener: UpdateListener | null = null;
       const finish = (v: boolean) => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         if (listener) this.listeners.delete(listener);
         resolve(v);
       };
+      const onAbort = () => finish(false);
       const timer = setTimeout(() => finish(false), timeoutMs);
-      listener = { end: () => finish(true), closed: () => finish(false) };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      listener = {
+        end: (pixels) => { if (pixels || ready()) finish(true); },
+        closed: () => finish(false),
+      };
       this.listeners.add(listener);
     });
   }
@@ -666,7 +675,6 @@ export class RfbConnection {
       }
     }
     this.inMessage = false;
-    this.updatesSeen++;
     if (pixels) {
       this.seq_++;
       this.confirmedAt = this.now();
@@ -770,7 +778,7 @@ export class RfbConnection {
       if (this.closedError) throw this.closedError;
       if (signal?.aborted) throw abortError(signal);
       beforeWrite?.();
-      return this.stream.write(data);
+      return this.stream.write(data, signal);
     });
     this.writeChain = p.catch(() => {});
     return p;

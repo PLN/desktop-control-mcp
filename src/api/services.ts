@@ -319,6 +319,8 @@ export interface TargetStatus {
     cursor: CursorVisibility | null;
     held: readonly (HeldInput & { releasesInMs: number })[];
     leds?: KeyboardLeds;
+    /** Targets whose text path is 'layout' (§7.3): the layout characters are resolved through. */
+    keyboardLayout?: string;
   };
   pointerTrack: {
     /** Image pixels of the calling session's default frame, named by frameId; null without one. */

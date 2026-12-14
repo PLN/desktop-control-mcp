@@ -124,8 +124,12 @@ export class TargetRuntimeImpl implements TargetHandle {
       cleared,
     });
     this.clipboard = new ClipboardServiceImpl(this.name, clock, () => backend.facets.clipboard, this.keyboard);
-    this.power = new PowerServiceImpl(this.name, () => backend.facets.power, this.lock);
-    this.media = new MediaServiceImpl(this.name, () => backend.facets.media, this.lock);
+    // A power action changes what a connection attempt finds: no backoff or probe from before it applies.
+    this.power = new PowerServiceImpl(this.name, () => backend.facets.power, this.lock, this.gate, () => {
+      this.backoff = null;
+      this.probeCache = null;
+    });
+    this.media = new MediaServiceImpl(this.name, () => backend.facets.media, this.lock, this.gate);
     this.keepAwake = new KeepAwakeImpl({
       target: this.name, clock, log: deps.log, capabilities: this.capabilities, gate: this.gate, lock: this.lock,
       pointer: this.pointer, keyboard: this.keyboard,
@@ -252,7 +256,8 @@ export class TargetRuntimeImpl implements TargetHandle {
           if (ce.body.code === 'AUTH_FAILED') {
             this.authFailure = { error: ce, until: now + AUTH_FAILURE_HOLD_MS };
             this.log.warn('authentication failed; not retried automatically', { target: this.name, cause: ce.body.cause, holdMs: AUTH_FAILURE_HOLD_MS });
-          } else if (!this.shuttingDown) {
+          } else if (!this.shuttingDown && !(ce.body.code === 'NO_PICTURE' && ce.body.cause === 'host_off')) {
+            // A machine that is off is not a failing connection: the next call (after power on) tries at once.
             const attempts = (this.backoff?.attempts ?? 0) + 1;
             this.backoff = { attempts, until: now + BACKOFF_MS[Math.min(attempts, BACKOFF_MS.length) - 1]!, error: ce };
           }
@@ -485,7 +490,7 @@ function withRetry(e: ControlError, retryAfterMs: number): ControlError {
     ...(e.body.target !== undefined ? { target: e.body.target } : {}),
     ...(e.body.details !== undefined ? { details: e.body.details } : {}),
     ...(e.body.next !== undefined ? { next: e.body.next } : {}),
-    retryable: e.body.code !== 'AUTH_FAILED',
+    retryable: e.body.code !== 'AUTH_FAILED' && e.body.retryable !== false,
     retryAfterMs,
     input: 'not_sent',
   });

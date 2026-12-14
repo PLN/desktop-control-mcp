@@ -72,6 +72,8 @@ export class InputGateImpl implements InputGate {
   private lastPointer: number | null = null;
   private sweeper: NodeJS.Timeout | null = null;
   private closed = false;
+  /** Resolved each time the running call or transition leaves its slot. */
+  private leaveWaiters: (() => void)[] = [];
 
   constructor(private readonly o: InputGateOptions) {}
 
@@ -206,6 +208,34 @@ export class InputGateImpl implements InputGate {
     return { keyboard: this.lastKeyboard, pointer: this.lastPointer };
   }
 
+  /**
+   * Waits until the call or transition that holds the slot now has left it, without taking a turn.
+   * A management operation (power, media) calls it after acquiring the TargetLock: input admitted
+   * before the lock finishes first, and queued input then fails fast on the lock (§4.3).
+   */
+  settle(maxWaitMs: number, signal?: AbortSignal): Promise<void> {
+    if (this.running === null) return Promise.resolve();
+    if (signal?.aborted) return Promise.reject(abortedError(signal, 'the call was cancelled while input in flight finished', { target: this.o.target }));
+    const running = this.running;
+    return new Promise<void>((resolve, reject) => {
+      const started = this.o.clock.now();
+      const done = (e?: Error) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        const i = this.leaveWaiters.indexOf(onLeave);
+        if (i >= 0) this.leaveWaiters.splice(i, 1);
+        if (e) reject(e); else resolve();
+      };
+      const onLeave = () => done();
+      const onAbort = () => done(abortedError(signal!, 'the call was cancelled while input in flight finished', { target: this.o.target }));
+      const timer = setTimeout(() => done(err('TARGET_BUSY', `input in flight (${running}) did not finish within ${maxWaitMs} ms`, {
+        target: this.o.target, cause: 'input_queue', retryAfterMs: 1000, details: { ahead: running, waitedMs: Math.round(this.o.clock.now() - started) },
+      })), maxWaitMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.leaveWaiters.push(onLeave);
+    });
+  }
+
   /** True while a call or transition is in flight or waiting. */
   busy(): boolean {
     return this.running !== null || this.queue.length > 0;
@@ -277,6 +307,7 @@ export class InputGateImpl implements InputGate {
   }
 
   private leave(): void {
+    for (const w of this.leaveWaiters.splice(0)) w();
     const next = this.queue[0];
     if (next) {
       this.running = next.name;

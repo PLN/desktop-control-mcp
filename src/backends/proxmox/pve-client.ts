@@ -22,6 +22,8 @@ export interface VmStatus {
   name: string | null;
 }
 export interface VncProxyTicket {
+  /** The node vncproxy was asked on: the console websocket must go to the same node. */
+  node: string;
   port: number;
   ticket: string;
   user: string;
@@ -29,6 +31,29 @@ export interface VncProxyTicket {
   password: string | null;
 }
 export interface TaskStatus { running: boolean; exitstatus: string | null }
+/** A VM configuration with its digest (PVE's guard against concurrent replacement) and the node it was read on. */
+export interface VmConfig { config: Record<string, unknown>; digest: string | null; node: string }
+
+/** PVE's answer for a VM that is not on the node asked (it migrated, or was deleted). */
+const VM_MISSING = /Configuration file '[^']*qemu-server\/\d+\.conf' does not exist|\bno such VM\b|\bVM \d+ (?:does not exist|not found)\b/i;
+
+/**
+ * A PVE property string: `file=none,media=cdrom`, `local:iso/x.iso,media=cdrom`, `serial0` or
+ * `type=serial0,memory=32`. A first element without `=` is the value of defaultKey.
+ */
+export function parsePveProperty(raw: string, defaultKey: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  raw.split(',').forEach((part, i) => {
+    const eq = part.indexOf('=');
+    if (eq < 0) {
+      if (i === 0 && part) out[defaultKey] = part;
+      return;
+    }
+    const k = part.slice(0, eq).trim();
+    if (k && !(k in out)) out[k] = part.slice(eq + 1);
+  });
+  return out;
+}
 
 const POWER_PATHS: Readonly<Record<PowerAction, string>> = {
   on: 'start', shutdown: 'shutdown', off: 'stop', reset: 'reset', reboot: 'reboot', suspend: 'suspend', resume: 'resume',
@@ -84,13 +109,32 @@ export class PveClient {
     });
   }
 
-  config(signal: AbortSignal, purpose: Purpose = 'read'): Promise<Record<string, unknown>> {
-    return this.onVm(purpose, signal, (base) => this.request<Record<string, unknown>>('GET', `${base}/config`, purpose, signal));
+  /**
+   * The configuration in effect (current=1): without it PVE answers with pending changes applied, and
+   * a change that is only staged would read as done.
+   */
+  async config(signal: AbortSignal, purpose: Purpose = 'read'): Promise<Record<string, unknown>> {
+    return (await this.configAt(signal, purpose)).config;
+  }
+
+  configAt(signal: AbortSignal, purpose: Purpose = 'read'): Promise<VmConfig> {
+    return this.onVm(purpose, signal, async (base, node) => {
+      const config = await this.request<Record<string, unknown>>('GET', `${base}/config?current=1`, purpose, signal) ?? {};
+      return { config, digest: typeof config.digest === 'string' && config.digest ? config.digest : null, node };
+    });
+  }
+
+  /** The node the VM is on now: one status read, following a migration. */
+  async vmNode(signal: AbortSignal): Promise<string> {
+    return this.onVm('read', signal, async (base, node) => {
+      await this.request<unknown>('GET', `${base}/status/current`, 'read', signal);
+      return node;
+    });
   }
 
   /** Step 4: a short-lived ticket; asks for the one-time password and falls back when PVE refuses the parameter. */
   vncproxy(signal: AbortSignal): Promise<VncProxyTicket> {
-    return this.onVm('console', signal, async (base) => {
+    return this.onVm('console', signal, async (base, node) => {
       let d: Record<string, unknown>;
       try {
         d = await this.request<Record<string, unknown>>('POST', `${base}/vncproxy`, 'console', signal, { websocket: '1', 'generate-password': '1' });
@@ -104,6 +148,7 @@ export class PveClient {
         throw err('PROTOCOL_ERROR', 'PVE answered vncproxy without a port and ticket', { target: this.target, cause: 'bad_frame', details: { fields: Object.keys(d) } });
       }
       return {
+        node,
         port,
         ticket: d.ticket,
         user: typeof d.user === 'string' ? d.user : this.cfg.tokenId.split('!')[0]!,
@@ -112,12 +157,17 @@ export class PveClient {
     });
   }
 
-  /** The vncwebsocket URL of step 5. Needs the node, which vncproxy() resolved. */
+  /** The vncwebsocket URL of step 5, on the node that issued the ticket. */
   websocketUrl(t: VncProxyTicket): string {
-    const u = new URL(`${this.cfg.apiUrl}/api2/json/nodes/${encodeURIComponent(this.node!)}/qemu/${this.cfg.vmid}/vncwebsocket`);
+    const u = new URL(`${this.cfg.apiUrl}/api2/json/nodes/${encodeURIComponent(t.node)}/qemu/${this.cfg.vmid}/vncwebsocket`);
     u.searchParams.set('port', String(t.port));
     u.searchParams.set('vncticket', t.ticket);
     return u.toString().replace(/^https:/, 'wss:');
+  }
+
+  /** A refused vncwebsocket upgrade (HTTP status and reason), mapped like any API answer. */
+  upgradeError(t: VncProxyTicket, status: number, statusText: string | undefined): ControlError {
+    return this.apiError(status, statusText || 'no message', `GET /nodes/${t.node}/qemu/${this.cfg.vmid}/vncwebsocket`, 'console');
   }
 
   /** The PVE version, for error details; null when it cannot be read. */
@@ -145,15 +195,28 @@ export class PveClient {
     });
   }
 
-  /** Polls the task until it has stopped or the deadline (Clock.now()) passes; null on the deadline. */
+  /**
+   * Polls the task until it has stopped or the deadline (Clock.now()) passes; null on the deadline.
+   * No poll starts at or past the deadline, and each one is cut off there, so running out of budget is
+   * always this null and never a request timeout.
+   */
   async waitTask(upid: string, deadline: number, signal: AbortSignal): Promise<TaskStatus | null> {
     // A task runs on the node in its id (UPID:node:…), which may not be the VM's node after a migration.
     const node = upid.split(':')[1] ?? this.node!;
     let wait = TASK_POLL_FIRST_MS;
     for (;;) {
-      const d = await this.request<Record<string, unknown>>('GET', `/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(upid)}/status`, 'power', signal);
+      let left = deadline - this.clock.now();
+      if (left <= 0) return null;
+      let d: Record<string, unknown>;
+      try {
+        d = await this.request<Record<string, unknown>>('GET', `/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(upid)}/status`, 'power', signal,
+          undefined, Math.min(REQUEST_TIMEOUT_MS, Math.max(100, left)));
+      } catch (e) {
+        if (this.clock.now() >= deadline && !signal.aborted && isControlError(e) && e.body.cause === 'connect_timeout') return null;
+        throw e;
+      }
       if (d.status !== 'running') return { running: false, exitstatus: typeof d.exitstatus === 'string' ? d.exitstatus : null };
-      const left = deadline - this.clock.now();
+      left = deadline - this.clock.now();
       if (left <= 0) return null;
       await this.clock.sleep(Math.min(wait, left), signal).catch(() => { throw abortedError(signal, 'waiting for the power task was cancelled', { target: this.target }); });
       wait = Math.min(TASK_POLL_MAX_MS, wait * 2);
@@ -162,8 +225,9 @@ export class PveClient {
 
   /* ---- media ----------------------------------------------------------------------------- */
 
-  async isoList(storage: string, signal: AbortSignal): Promise<MediaImage[]> {
-    const node = await this.resolveNode(signal);
+  /** The ISO images of a storage, as seen from node (default: where the VM was last found). */
+  async isoList(storage: string, signal: AbortSignal, onNode?: string): Promise<MediaImage[]> {
+    const node = onNode ?? await this.resolveNode(signal);
     const d = await this.request<unknown>('GET', `/nodes/${encodeURIComponent(node)}/storage/${encodeURIComponent(storage)}/content?content=iso`, 'media', signal);
     if (!Array.isArray(d)) return [];
     const out: MediaImage[] = [];
@@ -175,9 +239,13 @@ export class PveClient {
     return out;
   }
 
-  /** PUT …/config: synchronous, unlike POST (§8.2.4). */
-  setConfig(params: Record<string, string>, signal: AbortSignal): Promise<void> {
-    return this.onVm('media', signal, async (base) => { await this.request<unknown>('PUT', `${base}/config`, 'media', signal, params); });
+  /**
+   * PUT …/config on the node the configuration was read on: synchronous, unlike POST (§8.2.4). It does
+   * not follow a migration by itself (a vm_not_found error says the VM moved): what is written was
+   * checked against that node, and the caller checks again on the new one.
+   */
+  async setConfigOn(node: string, params: Record<string, string>, signal: AbortSignal): Promise<void> {
+    await this.request<unknown>('PUT', `/nodes/${encodeURIComponent(node)}/qemu/${this.cfg.vmid}/config`, 'media', signal, params);
   }
 
   /* ---- plumbing -------------------------------------------------------------------------- */
@@ -210,22 +278,22 @@ export class PveClient {
    * Runs fn against the VM's API path. When the node answers that the VM is not there (it migrated),
    * the cluster is asked once where it is now and fn runs again (§8.2.1 step 2).
    */
-  private async onVm<T>(purpose: Purpose, signal: AbortSignal, fn: (base: string) => Promise<T>): Promise<T> {
+  private async onVm<T>(purpose: Purpose, signal: AbortSignal, fn: (base: string, node: string) => Promise<T>): Promise<T> {
     const node = await this.resolveNode(signal);
     try {
-      return await fn(`/nodes/${encodeURIComponent(node)}/qemu/${this.cfg.vmid}`);
+      return await fn(`/nodes/${encodeURIComponent(node)}/qemu/${this.cfg.vmid}`, node);
     } catch (e) {
-      if (!(isControlError(e) && e.body.details?.vmMissing === true)) throw e;
+      if (!isVmMissing(e)) throw e;
       const moved = await this.locate(signal);
       if (moved === node) throw e;
-      return fn(`/nodes/${encodeURIComponent(moved)}/qemu/${this.cfg.vmid}`);
+      return fn(`/nodes/${encodeURIComponent(moved)}/qemu/${this.cfg.vmid}`, moved);
     }
   }
 
-  private async request<T>(method: 'GET' | 'POST' | 'PUT', path: string, purpose: Purpose, signal: AbortSignal, body?: Record<string, string>): Promise<T> {
+  private async request<T>(method: 'GET' | 'POST' | 'PUT', path: string, purpose: Purpose, signal: AbortSignal, body?: Record<string, string>, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
     const url = `${this.cfg.apiUrl}/api2/json${path}`;
     const what = `${method} ${path.replace(/\?.*$/, '')}`;
-    const sig = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
+    const sig = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     let res: Awaited<ReturnType<typeof fetch>>;
     let text: string;
     try {
@@ -242,7 +310,7 @@ export class PveClient {
       });
       text = await res.text();
     } catch (e) {
-      throw this.transportError(e, what, signal, sig);
+      throw this.transportError(e, what, signal, sig, timeoutMs);
     }
     let json: { data?: unknown; message?: unknown; errors?: unknown } = {};
     try {
@@ -254,13 +322,13 @@ export class PveClient {
     throw this.apiError(res.status, pveMessage(res.statusText, json), what, purpose);
   }
 
-  private transportError(e: unknown, what: string, outer: AbortSignal, sig: AbortSignal): ControlError {
+  private transportError(e: unknown, what: string, outer: AbortSignal, sig: AbortSignal, timeoutMs: number): ControlError {
     if (isControlError(e)) return e;
     if (outer.aborted) return abortedError(outer, `the call was cancelled during ${what}`, { target: this.target });
     const tls = tlsError(e, this.cfg.tls.mode, this.target, { endpoint: `${this.cfg.host}:${this.cfg.port}`, request: what });
     if (tls) return tls;
     const details = { endpoint: `${this.cfg.host}:${this.cfg.port}`, request: what, message: describeError(e) };
-    if (sig.aborted) return err('UNREACHABLE', `the PVE API did not answer ${what} within ${REQUEST_TIMEOUT_MS / 1000} s`, { target: this.target, cause: 'connect_timeout', details, next: [{ tool: 'desktop_status', args: { target: this.target } }] });
+    if (sig.aborted) return err('UNREACHABLE', `the PVE API did not answer ${what} within ${Math.round(timeoutMs / 100) / 10} s`, { target: this.target, cause: 'connect_timeout', details, next: [{ tool: 'desktop_status', args: { target: this.target } }] });
     const codes = errorCodes(e);
     const cause = codes.includes('ECONNREFUSED') ? 'refused'
       : codes.includes('ENOTFOUND') || codes.includes('EAI_AGAIN') ? 'dns'
@@ -289,13 +357,16 @@ export class PveClient {
       const code = purpose === 'power' ? 'POWER_FAILED' : purpose === 'media' ? 'MEDIA_FAILED' : 'BACKEND_FAILED';
       return err(code, `PVE refused: the VM is locked (${details.lock as string})`, { target: this.target, cause: 'vm_locked', retryable: false, details, next: [{ tool: 'desktop_status', args: { target: this.target } }] });
     }
-    if (/not running/i.test(message)) {
+    // "not running" means no picture only for the console and reads; a power or media request that PVE
+    // refuses because the VM is stopped is that request failing (below).
+    if (/not running/i.test(message) && (purpose === 'console' || purpose === 'read')) {
       return err('NO_PICTURE', 'no picture: the VM is not running', {
         target: this.target, cause: 'host_off', retryable: false, details,
         ...(this.cfg.powerActions.includes('on') ? { next: [{ tool: 'desktop_power', args: { target: this.target, action: 'on' } }] } : {}),
       });
     }
-    if (/does not exist|no such vm|not found/i.test(message) && status >= 400 && status < 600 && /\/qemu\//.test(what)) {
+    // Only PVE's answer about the VM itself: a missing ISO, storage or disk is not a moved VM.
+    if (VM_MISSING.test(message) && status >= 400 && status < 600 && /\/qemu\//.test(what)) {
       details.vmMissing = true;
       return err('UNREACHABLE', `node ${this.node ?? '?'} has no VM ${this.cfg.vmid}`, { target: this.target, cause: 'vm_not_found', retryable: false, details });
     }
@@ -303,6 +374,11 @@ export class PveClient {
     if (purpose === 'media') return err('MEDIA_FAILED', `PVE refused ${what}: ${message}`, { target: this.target, cause: message, retryable: false, details });
     return err('BACKEND_FAILED', `PVE refused ${what}: ${message}`, { target: this.target, cause: 'api_error', retryable: status >= 500, details });
   }
+}
+
+/** The node answered that the VM is not there: it may have migrated. */
+export function isVmMissing(e: unknown): boolean {
+  return isControlError(e) && e.body.details?.vmMissing === true;
 }
 
 /** PVE's own timeout for a guest shutdown: 15 s shorter than the budget, at least 1 s (§8.2.4). */

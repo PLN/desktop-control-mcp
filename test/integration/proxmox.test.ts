@@ -9,8 +9,12 @@ import type { Session, ToolResult } from '../../src/api/frontend.js';
 import { runPin } from '../../src/cli/pin.js';
 import { buildCore, builtinBackends, type Core } from '../../src/compose.js';
 import { ProcessRedactor } from '../../src/core/redact.js';
-import { createTlsDispatcher, spkiSha256 } from '../../src/core/tls.js';
-import { powerReading } from '../../src/backends/proxmox/pve-client.js';
+import { createTlsDispatcher, spkiSha256, tlsError } from '../../src/core/tls.js';
+import { silentLogger } from '../../src/core/log.js';
+import type { ProxmoxConfig } from '../../src/backends/proxmox/config.js';
+import { powerReading, PveClient } from '../../src/backends/proxmox/pve-client.js';
+import { mediaPack } from '../../src/frontends/packs/media.js';
+import { WebSocketOpenError, WebSocketStream } from '../../src/rfb/ws-stream.js';
 import { errorOf, ok, paintPattern, sleep, tempFile } from '../support/harness.js';
 import { MockPve, type MockPveOptions } from '../support/mock-pve.js';
 import { MockRfbServer } from '../support/mock-rfb-server.js';
@@ -39,10 +43,12 @@ interface PveHarnessOptions {
   tokenSecret?: string;
   /** Changes to the VM before the core starts. */
   vm?: (pve: MockPve) => void;
+  /** More QEMU-mode options of the RFB mock (acknowledgement gaps, a missing -257). */
+  qemu?: { pointerAck?: boolean; ackGapMs?: number; extendedKeys?: boolean };
 }
 
 async function startPve(o: PveHarnessOptions = {}): Promise<PveHarness> {
-  const rfb = await MockRfbServer.start({ width: 320, height: 200, qemu: { pointer: o.pointer ?? 'absolute' } });
+  const rfb = await MockRfbServer.start({ width: 320, height: 200, qemu: { pointer: o.pointer ?? 'absolute', ...o.qemu } });
   paintPattern(rfb);
   const pve = await MockPve.start({ rfb, tokenId: TOKEN_ID, tokenSecret: TOKEN_SECRET, ...o.pve });
   o.vm?.(pve);
@@ -316,16 +322,16 @@ test('media: list, mount a listed volume (read back), refuse an unlisted one, ca
   try {
     const list = ok(await h.call('desktop_media_list', {}));
     assert.match(list.text, /local:iso\/debian-12\.iso/);
-    const m = ok(await h.call('desktop_media_mount', { imageId: 'local:iso/debian-12.iso' }));
+    const m = ok(await h.call('desktop_media_mount', { image: 'local:iso/debian-12.iso' }));
     assert.equal((m.structured as { state: { image: { id: string } } }).state.image.id, 'local:iso/debian-12.iso');
     assert.equal(h.pve.vm.config.ide2, 'local:iso/debian-12.iso,media=cdrom');
 
-    const bad = errorOf(await h.call('desktop_media_mount', { imageId: 'local:iso/x.iso,media=disk' }));
+    const bad = errorOf(await h.call('desktop_media_mount', { image: 'local:iso/x.iso,media=disk' }));
     assert.equal(bad.code, 'MEDIA_NOT_FOUND');
     assert.equal(h.pve.callsTo(/\/config$/, 'PUT').length, 1, 'nothing unlisted reached the config');
 
     h.pve.ignoreConfigPut = true;
-    const na = errorOf(await h.call('desktop_media_mount', { imageId: 'local:iso/virtio-win.iso' }));
+    const na = errorOf(await h.call('desktop_media_mount', { image: 'local:iso/virtio-win.iso' }));
     assert.deepEqual([na.code, na.cause], ['MEDIA_FAILED', 'not_applied']);
     assert.equal((na.details as { found: string }).found, 'local:iso/debian-12.iso,media=cdrom');
     h.pve.ignoreConfigPut = false;
@@ -505,5 +511,343 @@ test('pin <target>: prints the fingerprint and writes the PEM atomically; the pi
   } finally {
     await pve.close();
     await rfb.close();
+  }
+});
+
+/* ---- Phase 2a review regressions ------------------------------------------------------------ */
+
+test('VeNCrypt Plain is the fallback when the console offers only type 19, even with a one-time password', async () => {
+  // The mock sends no acceptance byte after subtype 256 (VeNCrypt 0.2): a client waiting for one hangs.
+  const h = await startPve({ pve: { withPassword: 'vencrypt' } });
+  try {
+    ok(await h.call('desktop_screenshot', {}));
+    assert.equal(h.pve.issued.length, 1);
+    assert.ok(h.pve.issued[0]!.password, 'a one-time password was issued');
+    assert.deepEqual(h.rfb.auth.map((a) => [a.type, a.ok, a.username]), [['plain', true, 'automation@pve']]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('QEMU acknowledgements in separate updates: connect waits for -258 and -257, so the first input sees the real mode', async () => {
+  const h = await startPve({ pointer: 'relative', qemu: { ackGapMs: 80 } });
+  try {
+    ok(await h.call('desktop_screenshot', {}));
+    const s = status(await h.call('desktop_status', {}));
+    assert.deepEqual(s.input.pointer.native, ['relative']);
+    assert.match(s.session.detail, /QEMU extended key events/);
+    assert.match(s.session.detail, /pointer relative/);
+    ok(await h.call('desktop_mouse_click', {}));
+    await h.rfb.waitFor((m) => m.filter((x) => x.type === 'pointer').length >= 2);
+    assert.deepEqual(h.rfb.pointers().slice(0, 2), [{ mask: 1, x: 0x7fff, y: 0x7fff }, { mask: 0, x: 0x7fff, y: 0x7fff }]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a pointer mode QEMU never announced refuses pointer input cleanly; keys still work', async () => {
+  const h = await startPve({ qemu: { pointerAck: false } });
+  try {
+    ok(await h.call('desktop_screenshot', {}));
+    const e = errorOf(await h.call('desktop_mouse_move', { x: 10, y: 10 }));
+    assert.deepEqual([e.code, e.cause, e.input], ['TARGET_BUSY', 'pointer_mode_unknown', 'not_sent']);
+    assert.equal(h.rfb.pointers().length, 0, 'no pointer event was sent');
+    assert.match(status(await h.call('desktop_status', {})).session.detail, /pointer mode not announced yet/);
+    ok(await h.call('desktop_key', { key: 'F15' }));
+  } finally {
+    await h.close();
+  }
+});
+
+test('a console that closes while connect waits for the QEMU acknowledgements is not attached', async () => {
+  const h = await startPve({ qemu: { ackGapMs: 300 } });
+  try {
+    const pending = h.call('desktop_key', { key: 'F15' });
+    await h.rfb.waitFor((m) => m.some((x) => x.type === 'encodings'));
+    h.rfb.kick();
+    const e = errorOf(await pending);
+    assert.equal(e.input, 'not_sent');
+    assert.equal(status(await h.call('desktop_status', {})).session.state, 'disconnected');
+    assert.equal(h.rfb.qemuKeys().length, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('media: a cdromSlot that holds a disk is never overwritten, by mount or eject', async () => {
+  const h = await startPve({ proxmox: { cdromSlot: 'scsi0' } });
+  try {
+    const m = errorOf(await h.call('desktop_media_mount', { image: 'local:iso/debian-12.iso' }));
+    assert.deepEqual([m.code, m.cause], ['MEDIA_FAILED', 'slot_not_cdrom']);
+    const e = errorOf(await h.call('desktop_media_eject', {}));
+    assert.deepEqual([e.code, e.cause], ['MEDIA_FAILED', 'slot_not_cdrom']);
+    assert.equal(h.pve.callsTo(/\/config$/, 'PUT').length, 0);
+    assert.equal(h.pve.vm.config.scsi0, 'local-lvm:vm-104-disk-0,size=32G');
+  } finally {
+    await h.close();
+  }
+});
+
+test('media: reads use current=1, so a change PVE only staged is reported not applied; the PUT carries the digest', async () => {
+  const h = await startPve();
+  try {
+    h.pve.stageConfigPut = true;
+    const digest = h.pve.digest();
+    const na = errorOf(await h.call('desktop_media_mount', { image: 'local:iso/debian-12.iso' }));
+    assert.deepEqual([na.code, na.cause], ['MEDIA_FAILED', 'not_applied']);
+    assert.equal(h.pve.vm.pending.ide2, 'local:iso/debian-12.iso,media=cdrom', 'PVE staged it');
+    const put = h.pve.callsTo(/\/config$/, 'PUT')[0]!;
+    assert.equal(put.body.digest, digest);
+    for (const c of h.pve.callsTo(/\/qemu\/104\/config/, 'GET')) assert.match(c.path, /\?current=1$/);
+    assert.equal(status(await h.call('desktop_status', {})).media.image, null);
+
+    // The configuration changes between the read and the write: PVE refuses the stale digest.
+    h.pve.stageConfigPut = false;
+    h.pve.onCall = (c) => { if (c.method === 'PUT') h.pve.vm.config.boot = 'order=scsi0'; };
+    const stale = errorOf(await h.call('desktop_media_mount', { image: 'local:iso/debian-12.iso' }));
+    assert.equal(stale.code, 'MEDIA_FAILED');
+    assert.equal(h.pve.vm.config.ide2, 'none,media=cdrom');
+  } finally {
+    await h.close();
+  }
+});
+
+test('media: a migrated VM is followed before its storage is listed and written; a move between read and write is checked again', async () => {
+  const h = await startPve({ proxmox: { node: 'pve1' } });
+  try {
+    h.pve.migrate('pve2');
+    ok(await h.call('desktop_media_list', {}));
+    assert.ok(h.pve.callsTo(/\/storage\//).every((c) => c.path.startsWith('/nodes/pve2/')), 'storage listed on the new node');
+    ok(await h.call('desktop_media_mount', { image: 'local:iso/debian-12.iso' }));
+    assert.match(h.pve.callsTo(/\/config$/, 'PUT')[0]!.path, /^\/nodes\/pve2\//);
+
+    // The VM moves back after the configuration was read: the write to pve2 misses, and the volume is
+    // checked on pve1's storage before the write is repeated there.
+    let moved = false;
+    h.pve.onCall = (c) => { if (!moved && c.method === 'PUT') { moved = true; h.pve.migrate('pve1'); } };
+    const before = h.pve.calls.length;
+    ok(await h.call('desktop_media_mount', { image: 'local:iso/virtio-win.iso' }));
+    const order = h.pve.calls.slice(before).map((c) => `${c.method} ${c.path.replace(/\?.*$/, '')}`);
+    const firstPut = order.indexOf('PUT /nodes/pve2/qemu/104/config');
+    const secondPut = order.indexOf('PUT /nodes/pve1/qemu/104/config');
+    assert.ok(firstPut >= 0 && secondPut > firstPut, order.join('\n'));
+    assert.ok(order.slice(firstPut, secondPut).includes('GET /nodes/pve1/storage/local/content'), order.join('\n'));
+    assert.equal(h.pve.vm.config.ide2, 'local:iso/virtio-win.iso,media=cdrom');
+  } finally {
+    await h.close();
+  }
+});
+
+test('PVE errors: a missing volume is MEDIA_FAILED (not a moved VM); "not running" on a power action is POWER_FAILED', async () => {
+  const h = await startPve();
+  try {
+    ok(await h.call('desktop_media_list', {}));
+    h.pve.fail({ method: 'PUT', path: /\/config$/, status: 500, message: 'volume \'local:iso/debian-12.iso\' does not exist' });
+    const before = h.pve.callsTo(/cluster\/resources/).length;
+    const m = errorOf(await h.call('desktop_media_mount', { image: 'local:iso/debian-12.iso' }));
+    assert.equal(m.code, 'MEDIA_FAILED');
+    assert.notEqual(m.cause, 'vm_not_found');
+    assert.equal(h.pve.callsTo(/cluster\/resources/).length, before, 'no relocation for a missing volume');
+
+    h.pve.fail({ method: 'POST', path: /status\/reboot/, status: 500, message: 'VM 104 not running' });
+    const p = errorOf(await h.call('desktop_power', { action: 'reboot' }));
+    assert.equal(p.code, 'POWER_FAILED');
+  } finally {
+    await h.close();
+  }
+});
+
+test('power: once PVE returned a task id, a failure keeps it, is not retryable, and says completion is unknown', async () => {
+  const h = await startPve();
+  try {
+    h.pve.powerPlan.reboot = { delayMs: 2000 };
+    h.pve.fail({ path: /\/tasks\//, status: 500, message: 'proxy loop detected' });
+    const e = errorOf(await h.call('desktop_power', { action: 'reboot' }));
+    assert.equal(e.retryable, false);
+    const d = e.details as { upid: string; taskCompletion: string };
+    assert.match(d.upid, /^UPID:pve1:/);
+    assert.equal(d.taskCompletion, 'unknown');
+    assert.match(String(e.situation), /whether it completed is unknown/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('waitTask: no poll starts at or past the deadline', async () => {
+  const rfb = await MockRfbServer.start({ width: 8, height: 8 });
+  const pve = await MockPve.start({ rfb, tokenId: TOKEN_ID, tokenSecret: TOKEN_SECRET });
+  const dispatcher = createTlsDispatcher({ mode: 'pin', certPem: pve.cert.cert });
+  try {
+    let now = 1000;
+    const clock = { now: () => now, sleep: async () => { now += 5000; } };
+    const cfg = {
+      apiUrl: pve.url, host: '127.0.0.1', port: pve.port, vmid: pve.vmid, node: 'pve1', tokenId: TOKEN_ID,
+      tokenSecret: { reveal: () => TOKEN_SECRET }, tls: { mode: 'pin' }, powerActions: ['on'], powerBudgetMs: {}, isoStorage: null, cdromSlot: 'ide2', frameLatencyMs: 20,
+    } as unknown as ProxmoxConfig;
+    const client = new PveClient(cfg, 'vm', dispatcher, clock, silentLogger);
+    assert.equal(await client.waitTask('UPID:pve1:00000001:0:0:qmstart:104:x:', now, new AbortController().signal), null);
+    assert.equal(pve.callsTo(/\/tasks\//).length, 0);
+    // A running task, and the sleep between polls passes the deadline: the next poll is not made.
+    pve.powerPlan.start = { delayMs: 60_000 };
+    const upid = await client.startPower('on', 60_000, new AbortController().signal);
+    assert.equal(await client.waitTask(upid, now + 1000, new AbortController().signal), null);
+    assert.equal(pve.callsTo(/\/tasks\//).length, 1);
+  } finally {
+    await dispatcher.close();
+    await pve.close();
+    await rfb.close();
+  }
+});
+
+test('power on clears the backoff a stopped VM left: input and status work at once afterwards', async () => {
+  const h = await startPve({ vm: (p) => { p.vm.status = 'stopped'; p.vm.qmpstatus = 'stopped'; } });
+  try {
+    const off = errorOf(await h.call('desktop_key', { key: 'F15' }));
+    assert.deepEqual([off.code, off.cause], ['NO_PICTURE', 'host_off']);
+    const s0 = status(await h.call('desktop_status', {}));
+    assert.equal(s0.picture.state, 'host_off');
+    ok(await h.call('desktop_power', { action: 'on' }));
+    ok(await h.call('desktop_key', { key: 'F15' }));
+    const s = status(await h.call('desktop_status', {}));
+    assert.deepEqual(s.power, { state: 'on' });
+    assert.notEqual(s.picture.state, 'host_off');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a power action waits for input already being written before PVE is asked', async () => {
+  const h = await startPve();
+  try {
+    ok(await h.call('desktop_screenshot', {}));
+    let typeEnded = 0;
+    const typing = h.call('desktop_type', { text: 'abcd', delayMs: 120 }).then((r) => { typeEnded = Date.now(); return r; });
+    await h.rfb.waitFor((m) => m.some((x) => x.type === 'qemukey'));
+    const power = await h.call('desktop_power', { action: 'on' });
+    ok(await typing);
+    ok(power);
+    const post = h.pve.callsTo(/status\/start/, 'POST')[0]!;
+    assert.ok(post.at >= typeEnded - 20, `the power request (${post.at}) came after the typing ended (${typeEnded})`);
+  } finally {
+    await h.close();
+  }
+});
+
+test('the vncwebsocket upgrade refused with HTTP 403 is AUTH_FAILED with PVE\'s reason, not UNREACHABLE', async () => {
+  const h = await startPve();
+  try {
+    h.pve.rejectUpgrade = '403 permission denied - invalid vncticket';
+    const e = errorOf(await h.call('desktop_key', { key: 'F15' }));
+    assert.deepEqual([e.code, e.cause], ['AUTH_FAILED', 'permission_denied']);
+    assert.equal((e.details as { status: number }).status, 403);
+  } finally {
+    await h.close();
+  }
+});
+
+test('TLS failures of the WebSocket upgrade keep their classification: untrusted, pin mismatch', async () => {
+  const rfb = await MockRfbServer.start({ width: 8, height: 8 });
+  const pve = await MockPve.start({ rfb, tokenId: TOKEN_ID, tokenSecret: TOKEN_SECRET });
+  const url = `wss://127.0.0.1:${pve.port}/api2/json/nodes/pve1/qemu/104/vncwebsocket?port=5900&vncticket=x`;
+  try {
+    for (const [spec, code] of [
+      [{ mode: 'verify' }, 'TLS_VERIFY_FAILED'],
+      [{ mode: 'pin', certPem: makeTestCert({ commonName: 'other' }).cert }, 'TLS_PIN_MISMATCH'],
+    ] as const) {
+      const dispatcher = createTlsDispatcher(spec);
+      try {
+        const e = await WebSocketStream.connect(url, { dispatcher, outerTls: 'verified', describe: 'wss test', timeoutMs: 5000 }).then(
+          () => assert.fail('connected'), (x: unknown) => x);
+        assert.ok(e instanceof WebSocketOpenError);
+        assert.doesNotMatch(e.message, /: $/);
+        assert.equal(tlsError(e.origin, spec.mode, 'vm')?.body.code, code);
+      } finally {
+        await dispatcher.close();
+      }
+    }
+    assert.equal(pve.upgrades.length, 0);
+  } finally {
+    await pve.close();
+    await rfb.close();
+  }
+});
+
+test('an expired pinned certificate is TLS_VERIFY_FAILED/expired, not a pin mismatch', async () => {
+  const expired = makeTestCert({ days: -1 });
+  const h = await startPve({ pve: { cert: expired } });
+  try {
+    const e = errorOf(await h.call('desktop_screenshot', {}));
+    assert.deepEqual([e.code, e.cause], ['TLS_VERIFY_FAILED', 'expired']);
+  } finally {
+    await h.close();
+  }
+});
+
+test('ticket and password stay redacted when the console refuses or closes with a reason that echoes them', async () => {
+  const secrets: string[] = [];
+  const texts: string[] = [];
+  // RFB refusal whose reason quotes ticket and password.
+  const h = await startPve();
+  try {
+    h.pve.onIssue = (i) => {
+      secrets.push(i.ticket, i.password!);
+      h.rfb.opts.security = 'refuse';
+      h.rfb.opts.refuseReason = `ticket ${i.ticket} with password ${i.password} refused`;
+    };
+    const r = await h.call('desktop_screenshot', {});
+    const e = errorOf(r);
+    assert.equal(e.code, 'AUTH_FAILED');
+    texts.push(r.text, JSON.stringify(r.structured));
+  } finally {
+    await h.close();
+  }
+  texts.push(...h.logs);
+  // A WebSocket closed by PVE with a reason that quotes the password.
+  const h2 = await startPve();
+  try {
+    h2.pve.onIssue = (i) => { secrets.push(i.password!); };
+    h2.pve.closeAfterUpgrade = { code: 4001, reason: (i) => `bad password ${i.password}` };
+    const r = await h2.call('desktop_key', { key: 'F15' });
+    errorOf(r);
+    texts.push(r.text, JSON.stringify(r.structured));
+  } finally {
+    await h2.close();
+  }
+  texts.push(...h2.logs);
+  assert.equal(secrets.length, 3);
+  const all = texts.join('\n');
+  assert.match(all, /refused/);
+  for (const secret of secrets) assert.ok(!all.includes(secret), 'a secret leaked');
+});
+
+test('media tools take { image } and carry their own 60 s deadline', async () => {
+  const h = await startPve();
+  try {
+    const tools = h.core.router.listTools(h.session);
+    const mount = tools.find((t) => t.name === 'desktop_media_mount')!;
+    assert.ok(JSON.stringify(mount.inputSchema).includes('"image"'));
+    assert.ok(!JSON.stringify(mount.inputSchema).includes('imageId'));
+    const e = errorOf(await h.call('desktop_media_mount', { imageId: 'local:iso/debian-12.iso' }));
+    assert.equal(e.code, 'INVALID_ARGUMENT');
+    for (const name of ['desktop_media_mount', 'desktop_media_eject']) {
+      const def = mediaPack.tools({} as never).find((t) => t.name === name)!;
+      assert.equal(def.timeoutMs?.({}, null), 60_000, name);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('a terminal failure repeated from the backoff window stays retryable: false', async () => {
+  const h = await startPve({ vm: (p) => { p.vm.config.vga = 'type=serial0'; } });
+  try {
+    const first = errorOf(await h.call('desktop_key', { key: 'F15' }));
+    assert.deepEqual([first.code, first.cause, first.retryable], ['CAPABILITY_UNAVAILABLE', 'serial_console', false]);
+    const again = errorOf(await h.call('desktop_key', { key: 'F15' }));
+    assert.equal(again.code, 'CAPABILITY_UNAVAILABLE');
+    assert.ok(typeof again.retryAfterMs === 'number', 'refused by the backoff window');
+    assert.equal(again.retryable, false);
+  } finally {
+    await h.close();
   }
 });
