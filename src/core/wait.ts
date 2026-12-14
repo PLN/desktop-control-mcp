@@ -118,12 +118,19 @@ export async function waitFor(deps: WaitDeps, req: WaitRequest, signal: AbortSig
     });
   };
 
+  const expired = () => clock.now() >= deadline || expiry.signal.aborted;
+
   try {
+    if (req.timeoutMs <= 0 || expired()) throw timedOut();
     for (;;) {
       const lookStarted = clock.now();
       polls++;
       try {
-        const { image, record } = await frames.pixels(session, req.view, look, { register: false, ...(needsOcr ? { maxPixels: deps.ocr.maxPixels } : {}) });
+        const { image, record } = await raceAbort(
+          frames.pixels(session, req.view, look, { register: false, ...(needsOcr ? { maxPixels: deps.ocr.maxPixels } : {}) }),
+          look,
+        );
+        if (expired()) throw timedOut();
         if (c.kind === 'changed') {
           const atMs = Math.round(clock.now() - start);
           if (!first) {
@@ -141,11 +148,16 @@ export async function waitFor(deps: WaitDeps, req: WaitRequest, signal: AbortSig
           if (!blank) return { afterMs: atMs, polls, recognitions, observation };
         } else {
           if (!recognised || !samePicture(recognised.image, image)) {
-            const r = await deps.ocr.recognize(image, req.langs?.length ? { langs: req.langs } : {}, look);
+            const r = await raceAbort(
+              deps.ocr.recognize(image, req.langs?.length ? { langs: req.langs } : {}, look),
+              look,
+            );
+            if (expired()) throw timedOut();
             recognitions++;
             const words = req.minConf !== undefined ? r.words.filter((w) => w.conf >= req.minConf!) : r.words;
             recognised = { image, words, text: r.text };
           }
+          if (expired()) throw timedOut();
           // Measured once the recognition is done: the condition holds from then, not from the capture.
           const atMs = Math.round(clock.now() - start);
           const matches = findPhrase(recognised.words, c.phrase);
@@ -189,4 +201,16 @@ export async function waitFor(deps: WaitDeps, req: WaitRequest, signal: AbortSig
 
 function pick(b: ErrorBody): Pick<ErrorBody, 'code' | 'cause' | 'situation'> {
   return { code: b.code, ...(b.cause !== undefined ? { cause: b.cause } : {}), situation: b.situation };
+}
+
+function raceAbort<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) { p.catch(() => {}); return Promise.reject(signal.reason ?? new Error('aborted')); }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
+    );
+  });
 }

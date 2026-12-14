@@ -149,7 +149,12 @@ export class FramePipelineImpl implements FramePipeline {
       const screen = this.requireScreen();
       const located = this.locate(session, req);
       const epochBefore = this.host.epoch();
-      const { frame, generation, layoutRev } = await this.captureTagged(screen, this.captureRequest(req, located.regionSrc?.source ?? located.display?.rect), signal);
+      // When refreshDisplay is set (wake), re-read the whole requested display even for a region
+      // crop so blankness is judged on fresh display pixels rather than stale ones outside the crop.
+      const captureRect = req.refreshDisplay && located.regionSrc
+        ? (screen.size() ? this.displayRect(located.regionSrc.record.display, screen.size()!) ?? undefined : undefined)
+        : (located.regionSrc?.source ?? located.display?.rect);
+      const { frame, generation, layoutRev } = await this.captureTagged(screen, this.captureRequest(req, captureRect), signal);
       if (located.regionSrc) this.checkRegionSource(located.regionSrc.record, generation, frame.epoch, layoutRev);
       const { name, source } = this.settle(req, located, frame, epochBefore);
       const format = req.format ?? this.host.defaults.format;

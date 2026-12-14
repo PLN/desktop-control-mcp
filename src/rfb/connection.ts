@@ -105,13 +105,12 @@ export class RfbConnection {
   private refreshTail: Promise<void> = Promise.resolve();
   private activeRefreshed = 0;
   /**
-   * Upper bound on uncollected pixel-update answers that may still be in flight from cancelled or
-   * timed-out refreshed captures. A refreshed capture drains that many updates (plus one when an
-   * incremental request is outstanding) using 1×1 non-incremental probes before requesting its real
-   * region, so stale answers never satisfy it and no extra full-region reply is left on the wire.
+   * Uncollected pixel-update answers that may still be in flight from cancelled or timed-out
+   * refreshed captures (each keeping its remaining Coverage so split/partial updates cannot retire
+   * a request early). A refreshed capture drains this queue (plus any outstanding incremental
+   * request) using 1×1 non-incremental probes before requesting its real region.
    */
-  private strayCount = 0;
-  private strayFrom = 0;
+  private strayQueue: Array<{ coverage: Coverage | null; fromOffset: number }> = [];
   private measuredRefreshMs: number;
   private requestsWritten = 0;
 
@@ -329,10 +328,7 @@ export class RfbConnection {
     const coverage = new Coverage(r);
     const deadline = this.opts.refreshBaseMs + this.measuredRefreshMs;
     // A 1×1 non-incremental probe strictly smaller than (or disjoint from) r used to flush stale
-    // answers when an incremental or cancelled request may still be on the wire. Because a 1×1
-    // probe cannot cover a larger region (and is disjoint when r is 1×1 on fb.width > 1), any
-    // non-merged probe reply arriving after the real request is written cannot satisfy coverage,
-    // and FIFO delivery drains it before the real reply completes — leaving zero stray full frames.
+    // answers when an incremental or cancelled request may still be on the wire.
     const probeRect: FbRect = r.width === 1 && r.height === 1 && this.fb.width > 1
       ? { x: r.x === 0 ? 1 : 0, y: r.y, width: 1, height: 1 }
       : { x: r.x, y: r.y, width: 1, height: 1 };
@@ -342,14 +338,8 @@ export class RfbConnection {
     let fromOffset = Infinity;
     let freshOffset = Infinity;
     let writtenAt = 0;
-    let written = 0;
-    let initialToSkip = 0;
-    let toSkip = 0;
-    /** Pixel updates consumed while draining: each answered one stale request or one of our probes. */
-    let drained = 0;
-    let probesSent = 0;
-    /** Probe replies that arrived after the real request and were skipped. */
-    let lateProbes = 0;
+    const draining: Array<{ coverage: Coverage | null; fromOffset: number }> = [];
+    const probeQueue: Array<{ coverage: Coverage; fromOffset: number }> = [];
     let freshWritten = false;
     let completed = false;
     let currentRects: FbRect[] = [];
@@ -359,10 +349,10 @@ export class RfbConnection {
     const sendProbe = () =>
       this.send(framebufferUpdateRequest(false, probeRect.x, probeRect.y, probeRect.width, probeRect.height), () => {
         this.requestsWritten++;
-        written++;
-        probesSent++;
+        const at = this.stream.bytesReceived;
+        probeQueue.push({ coverage: new Coverage(probeRect), fromOffset: at });
         if (fromOffset === Infinity) {
-          fromOffset = this.stream.bytesReceived;
+          fromOffset = at;
           writtenAt = this.now();
         }
       }, writes.signal);
@@ -370,7 +360,6 @@ export class RfbConnection {
     const sendFresh = () =>
       this.send(framebufferUpdateRequest(false, r.x, r.y, r.width, r.height), () => {
         this.requestsWritten++;
-        written++;
         freshWritten = true;
         freshOffset = this.stream.bytesReceived;
         if (fromOffset === Infinity) {
@@ -384,10 +373,10 @@ export class RfbConnection {
         { covered: Math.round(coverage.fraction() * 1000) / 1000, region: r }),
     (done, fail) => {
       // Take ownership of any outstanding incremental or stray replies synchronously before writing.
-      initialToSkip = (this.incrementalOutstanding ? 1 : 0) + this.strayCount;
-      toSkip = initialToSkip;
-      this.strayCount = 0;
-      if (toSkip > 0) sendProbe().catch(fail);
+      if (this.incrementalOutstanding) draining.push({ coverage: null, fromOffset: 0 });
+      for (const s of this.strayQueue) draining.push(s);
+      this.strayQueue.length = 0;
+      if (draining.length > 0) sendProbe().catch(fail);
       else sendFresh().catch(fail);
 
       return {
@@ -397,21 +386,26 @@ export class RfbConnection {
           // A metadata-only update (e.g. a standalone -308) neither drains a stale pixel reply nor
           // satisfies a refresh.
           if (!pixels) return;
-          // Still draining stale replies from before this refresh (whether an update began before
-          // or after our first write).
-          if (toSkip > 0) {
-            toSkip--;
-            drained++;
-            if (toSkip > 0) sendProbe().catch(fail);
+          // Still draining stale replies from before this refresh: a partial strip advances the
+          // head entry's coverage without retiring it until the whole requested area is covered.
+          if (draining.length > 0) {
+            const head = draining[0]!;
+            if (head.coverage === null) {
+              draining.shift();
+            } else {
+              for (const rect of currentRects) head.coverage.add(rect);
+              if (head.coverage.complete()) draining.shift();
+              else return;
+            }
+            if (draining.length > 0) sendProbe().catch(fail);
             else if (!freshWritten) sendFresh().catch(fail);
             return;
           }
           // Fresh phase: only updates that began after the real region request was written count.
           if (!freshWritten || offset < freshOffset) return;
           // Ignore a leftover 1×1 probe reply that arrived after sendFresh() was written.
-          if (probesSent > 0 && currentRects.length === 1 && isProbeRect(currentRects[0]!)) {
-            probesSent--;
-            lateProbes++;
+          if (probeQueue.length > 0 && currentRects.length === 1 && isProbeRect(currentRects[0]!)) {
+            probeQueue.shift();
             return;
           }
           for (const rect of currentRects) coverage.add(rect);
@@ -425,23 +419,18 @@ export class RfbConnection {
         resize: () => fail(new Restart()),
         cleanup: () => {
           writes.abort();
-          // Cancelled, timed out or restarted: any uncollected replies (existing strays plus
-          // requests this refresh actually wrote, minus the updates that answered them) remain in flight.
-          // A partial answer to the real request does not retire it: a server may send the rest of
-          // the region in later updates, which must not satisfy the next refresh. Until coverage is
-          // complete, the real request counts as one uncollected reply.
+          // Cancelled, timed out or restarted: preserve exact remaining coverage for every
+          // uncollected reply so delayed strips cannot retire a request early or satisfy the next.
           if (!completed) {
-            const uncollected = Math.max(freshWritten ? 1 : 0, initialToSkip + written - drained - lateProbes);
-            if (uncollected > 0) this.markStray(uncollected, fromOffset === Infinity ? this.stream.bytesReceived : fromOffset);
+            const leftover: Array<{ coverage: Coverage | null; fromOffset: number }> = [...draining, ...probeQueue];
+            if (freshWritten && !coverage.complete()) {
+              leftover.push({ coverage, fromOffset: freshOffset });
+            }
+            if (leftover.length > 0) this.strayQueue.unshift(...leftover);
           }
         },
       };
     });
-  }
-
-  private markStray(count: number, from: number): void {
-    this.strayFrom = this.strayCount > 0 ? Math.min(this.strayFrom, from) : from;
-    this.strayCount += count;
   }
 
   /** Registers an update listener until it settles; handles abort, timeout and connection loss. */
@@ -531,6 +520,7 @@ export class RfbConnection {
     await this.reader.bytes(1);
     const count = await this.reader.u16();
     let pixels = false;
+    const pixelRects: FbRect[] = [];
     for (let i = 0; i < count; i++) {
       const x = await this.reader.u16();
       const y = await this.reader.u16();
@@ -580,6 +570,7 @@ export class RfbConnection {
       }
       if (pixel) {
         pixels = true;
+        pixelRects.push(r);
         this.epochCoverage.add(r);
         for (const l of this.listeners) l.rect?.(r, offset);
       }
@@ -588,8 +579,19 @@ export class RfbConnection {
     if (pixels) {
       this.seq_++;
       this.confirmedAt = this.now();
-      // Pixels while no refreshed capture runs: one answer nobody collected has now arrived.
-      if (this.strayCount > 0 && this.activeRefreshed === 0 && offset >= this.strayFrom) this.strayCount--;
+      // Pixels while no refreshed capture runs: advance the head uncollected reply's coverage and
+      // retire it only once its full region is covered (partial strips leave the rest pending).
+      if (this.strayQueue.length > 0 && this.activeRefreshed === 0) {
+        const head = this.strayQueue[0]!;
+        if (offset >= head.fromOffset) {
+          if (head.coverage === null) {
+            this.strayQueue.shift();
+          } else {
+            for (const r of pixelRects) head.coverage.add(r);
+            if (head.coverage.complete()) this.strayQueue.shift();
+          }
+        }
+      }
     }
     if (!this.ready && this.epochCoverage.complete()) this.ready = true;
     this.incrementalOutstanding = false;
@@ -627,6 +629,7 @@ export class RfbConnection {
     this.pointerPos_ = null;          // a reported position of the old size addresses nothing now
     this.emit('resize', { width, height, epoch: this.epoch_ });
     for (const l of [...this.listeners]) l.resize?.();
+    this.strayQueue.length = 0;       // old-size coverage belongs to the previous epoch
     this.startEpoch();
   }
 

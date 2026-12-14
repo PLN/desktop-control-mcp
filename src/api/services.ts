@@ -62,6 +62,8 @@ export interface ShotRequest {
   quality?: number;
   /** Default 0: the rectangle shown is re-read from the remote side (§3.2 CaptureRequest). */
   maxAgeMs?: number;
+  /** When true (wake), refresh the whole display before evaluating blankness even if region is set. */
+  refreshDisplay?: boolean;
 }
 export interface Shot {
   record: FrameRecord;

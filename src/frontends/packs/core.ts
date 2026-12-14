@@ -124,8 +124,9 @@ function screenshotResult(name: string, shot: Shot, extra: Record<string, unknow
 async function screenshotWithWake(t: TargetHandle, args: ScreenshotArgs, req: ReturnType<typeof shotRequestFull>, call: ToolCall): Promise<ToolResult> {
   let first: Shot | null = null;
   let asleep: unknown = null;
+  const wakeReq = { ...req, refreshDisplay: true };
   try {
-    first = await t.frames.shot(call.session, req, call.signal);
+    first = await t.frames.shot(call.session, wakeReq, call.signal);
   } catch (e) {
     const ce = toControlError(e);
     if (ce.body.code === 'NO_PICTURE' && ce.body.cause === 'host_off') {
@@ -165,7 +166,7 @@ async function screenshotWithWake(t: TargetHandle, args: ScreenshotArgs, req: Re
       }
     }
     const left = Math.max(1, Math.round(WAKE_WAIT_MS - (performance.now() - started)));
-    const shot = await t.frames.shot(call.session, req, AbortSignal.any([call.signal, AbortSignal.timeout(left)]));
+    const shot = await t.frames.shot(call.session, wakeReq, AbortSignal.any([call.signal, AbortSignal.timeout(left)]));
     const afterMs = Math.round(performance.now() - started);
     const note = woke
       ? `\nSent ${sent} once to wake the display; a picture arrived after ${(afterMs / 1000).toFixed(1)} s.`

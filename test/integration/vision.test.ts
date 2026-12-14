@@ -210,3 +210,34 @@ test('wait_for on a target whose first frame never comes: WAIT_TIMEOUT with the 
     await h.close();
   }
 });
+
+/** A recognizer that ignores AbortSignal and resolves late. */
+class UncooperativeOcr extends FakeOcr {
+  override async recognize(image: Parameters<FakeOcr['recognize']>[0], opts: { langs?: readonly string[] }): ReturnType<FakeOcr['recognize']> {
+    await sleep(250);
+    return super.recognize(image, opts);
+  }
+}
+
+test('wait_for rejects at its deadline even when recognition ignores cancellation, and timeoutMs 0 always times out', () => withOcr(async (h) => {
+  h.mock.paint({ x: 20, y: 20, width: 40, height: 12 }, GREEN);
+  const { waitFor } = await import('../../src/core/wait.js');
+  const { systemClock } = await import('../../src/core/clock.js');
+  const rt = h.core.runtimes.get('lab')!;
+  const deps = { target: 'lab', clock: systemClock, frames: rt.frames, session: h.session, ocr: h.core.ocr, fidelity: 'lossless' as const, pollMs: 10 };
+  const t0 = Date.now();
+  await assert.rejects(
+    waitFor(deps, { condition: { kind: 'text', phrase: 'Done' }, view: {}, timeoutMs: 40 }, new AbortController().signal),
+    (e: { body?: { code?: string } }) => e.body?.code === 'WAIT_TIMEOUT',
+  );
+  assert.ok(Date.now() - t0 < 180, 'timed out near 40 ms without waiting 250 ms for uncooperative OCR');
+
+  // Warm picture wait with timeoutMs: 0 always times out.
+  ok(await h.call('desktop_screenshot', {}));
+  for (let i = 0; i < 5; i++) {
+    await assert.rejects(
+      waitFor(deps, { condition: { kind: 'picture' }, view: {}, timeoutMs: 0 }, new AbortController().signal),
+      (e: { body?: { code?: string } }) => e.body?.code === 'WAIT_TIMEOUT',
+    );
+  }
+}, {}, new UncooperativeOcr()));

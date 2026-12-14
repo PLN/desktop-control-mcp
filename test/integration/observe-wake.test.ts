@@ -163,3 +163,31 @@ test('wake: an F15-down that settles after the connection dropped is released on
     await h.close();
   }
 });
+
+test('wake on a region crop refreshes the display before evaluating blankness (no stale pixels outside crop)', async () => {
+  const h = await startHarness();
+  try {
+    h.mock.paint({ x: 0, y: 0, width: 320, height: 200 }, [0, 0, 0]);
+    const full = ok(await h.call('desktop_screenshot', {}));
+    const fid = (full.structured as { frameId: string }).frameId;
+    // Now light the display EXCEPT the 16x16 top-left corner; the cached framebuffer is still all black!
+    h.mock.paint({ x: 16, y: 0, width: 304, height: 200 }, [200, 200, 200]);
+    h.mock.paint({ x: 0, y: 16, width: 16, height: 184 }, [200, 200, 200]);
+    const r = ok(await h.call('desktop_screenshot', {
+      frameId: fid, region: { x: 0, y: 0, width: 16, height: 16 }, wake: true,
+    }));
+    assert.equal((r.structured as { picture: string }).picture, 'visible');
+    assert.equal((r.structured as { wake: { sent: unknown } }).wake.sent, null, 'refreshed display was lit; no F15 sent');
+    assert.equal(h.mock.keys().length, 0);
+
+    // Reverse: now turn the whole display black; wake on that same 16x16 corner must detect blank and send F15.
+    h.mock.paint({ x: 0, y: 0, width: 320, height: 200 }, [0, 0, 0]);
+    const r2 = ok(await h.call('desktop_screenshot', {
+      frameId: fid, region: { x: 0, y: 0, width: 16, height: 16 }, wake: true,
+    }));
+    assert.equal((r2.structured as { wake: { sent: unknown } }).wake.sent, 'F15');
+    assert.equal(h.mock.keys().length, 2);
+  } finally {
+    await h.close();
+  }
+});

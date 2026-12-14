@@ -221,3 +221,64 @@ test('a refresh cancelled after part of its answer: the delayed rest never satis
     assert.deepEqual(rgb(f.data, W, 10, H - 2), [0, 200, 0], 'the old bottom half did not complete the new refresh');
   } finally { c.close(); await m.close(); }
 });
+
+test('a refresh cancelled before either half arrives: top half while idle leaves bottom half drained too', async () => {
+  const W = 64, H = 48;
+  const top = { x: 0, y: 0, width: W, height: H / 2 };
+  const bottom = { x: 0, y: H / 2, width: W, height: H / 2 };
+  const m = await MockRfbServer.start({ width: W, height: H });
+  m.paint({ x: 0, y: 0, width: W, height: H }, [200, 0, 0]);
+  const c = await openConn(m);
+  try {
+    await c.capture({ maxAgeMs: 0 });
+    m.ignoreFull = true;
+    const before = m.requests().length;
+    const ac = new AbortController();
+    const pending = c.capture({ maxAgeMs: 0 }, ac.signal);
+    await m.waitFor(() => m.requests().length > before);
+    ac.abort();
+    await assert.rejects(pending);
+    // First half arrives while idle: must NOT retire the whole cancelled request.
+    const seq = c.seq;
+    await m.sendUpdate([{ kind: 'raw', rect: top }]);
+    for (let i = 0; i < 100 && c.seq === seq; i++) await sleep(5);
+    const rest = await m.buildUpdateFor([{ kind: 'raw', rect: bottom }]);
+    m.paint({ x: 0, y: 0, width: W, height: H }, [0, 200, 0]);
+    m.ignoreFull = false;
+    for (const s of m.sockets) s.held.push(rest);
+    const f = await c.capture({ maxAgeMs: 0, region: bottom });
+    assert.equal(f.freshness, 'refreshed');
+    assert.deepEqual(rgb(f.data, W, 10, H - 2), [0, 200, 0], 'idle top half did not retire the delayed red bottom half');
+  } finally { c.close(); await m.close(); }
+});
+
+test('a refresh cancelled after strip 1 of 3: remaining two separate strips are both drained before fresh pixels', async () => {
+  const W = 64, H = 48;
+  const s1 = { x: 0, y: 0, width: W, height: 16 };
+  const s2 = { x: 0, y: 16, width: W, height: 16 };
+  const s3 = { x: 0, y: 32, width: W, height: 16 };
+  const m = await MockRfbServer.start({ width: W, height: H });
+  m.paint({ x: 0, y: 0, width: W, height: H }, [200, 0, 0]);
+  const c = await openConn(m);
+  try {
+    await c.capture({ maxAgeMs: 0 });
+    m.ignoreFull = true;
+    const before = m.requests().length;
+    const ac = new AbortController();
+    const pending = c.capture({ maxAgeMs: 0 }, ac.signal);
+    await m.waitFor(() => m.requests().length > before);
+    const seq = c.seq;
+    await m.sendUpdate([{ kind: 'raw', rect: s1 }]);
+    for (let i = 0; i < 100 && c.seq === seq; i++) await sleep(5);
+    const u2 = await m.buildUpdateFor([{ kind: 'raw', rect: s2 }]);
+    const u3 = await m.buildUpdateFor([{ kind: 'raw', rect: s3 }]);
+    ac.abort();
+    await assert.rejects(pending);
+    m.paint({ x: 0, y: 0, width: W, height: H }, [0, 200, 0]);
+    m.ignoreFull = false;
+    for (const s of m.sockets) s.held.push(u2, u3);
+    const f = await c.capture({ maxAgeMs: 0, region: s3 });
+    assert.equal(f.freshness, 'refreshed');
+    assert.deepEqual(rgb(f.data, W, 10, H - 2), [0, 200, 0], 'both delayed red strips were drained before accepting green');
+  } finally { c.close(); await m.close(); }
+});
