@@ -77,9 +77,7 @@ export class FramePipelineImpl implements FramePipeline {
       const regionSrc = req.region ? this.rectToSource(session, req.region, req.frameId) : null;
       const display = this.pickDisplay(req.display);
       const { frame, generation, layoutRev } = await this.captureTagged(screen, this.captureRequest(req, regionSrc?.source ?? display.rect), signal);
-      if (regionSrc && regionSrc.record.epoch !== frame.epoch) {
-        throw stale(this.host.target, 'resized', 'the screen was resized since the frame the region refers to');
-      }
+      if (regionSrc) this.checkRegionSource(regionSrc.record, generation, frame.epoch, layoutRev);
       const full = { x: 0, y: 0, width: frame.width, height: frame.height };
       const source = clip(regionSrc?.source ?? display.rect ?? full, full);
       if (!source) throw err('DISPLAY_LAYOUT_MISMATCH', 'the requested rectangle lies outside the screen', { target: this.host.target, next: [{ tool: 'desktop_status', args: { target: this.host.target } }] });
@@ -120,6 +118,7 @@ export class FramePipelineImpl implements FramePipeline {
       const regionSrc = req.region ? this.rectToSource(session, req.region, req.frameId) : null;
       const display = this.pickDisplay(req.display);
       const { frame, generation, layoutRev } = await this.captureTagged(screen, this.captureRequest(req, regionSrc?.source ?? display.rect), signal);
+      if (regionSrc) this.checkRegionSource(regionSrc.record, generation, frame.epoch, layoutRev);
       const full = { x: 0, y: 0, width: frame.width, height: frame.height };
       const source = clip(regionSrc?.source ?? display.rect ?? full, full) ?? full;
       const data = new Uint8Array(source.width * source.height * 4);
@@ -210,6 +209,18 @@ export class FramePipelineImpl implements FramePipeline {
 
   dropSession(session: string): void {
     this.store.dropSession(session);
+  }
+
+  /**
+   * A region was mapped to source pixels through a frame checked before the capture. The capture
+   * may have waited for a reconnect, a resize or a layout change: then the mapping addresses a
+   * different screen, and the region is refused rather than shown from the wrong place.
+   */
+  private checkRegionSource(record: FrameRecord, generation: number, epoch: number, layoutRev: number): void {
+    const t = this.host.target;
+    if (record.generation !== generation) throw stale(t, 'reconnected', 'the connection was re-established since the frame the region refers to');
+    if (record.epoch !== epoch) throw stale(t, 'resized', 'the screen was resized since the frame the region refers to');
+    if (record.layoutRev !== layoutRev) throw stale(t, 'layout_changed', 'the display layout changed since the frame the region refers to');
   }
 
   private requireScreen(): ScreenFacet {

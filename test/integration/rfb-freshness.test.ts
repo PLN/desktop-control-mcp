@@ -155,3 +155,96 @@ test('the quiet window does not expire while a large rectangle is still arriving
     assert.deepEqual(rgb(f.data, 200, 199, 149), [9, 99, 199], 'the capture waited for the whole update');
   } finally { c.close(); await m.close(); }
 });
+
+for (const how of ['cancelled', 'timed out'] as const) {
+  test(`a refreshed capture ${how} after its request went out: its late answer never completes the next strict capture`, async () => {
+    const m = await MockRfbServer.start({ width: 64, height: 48 });
+    m.paint({ x: 0, y: 0, width: 64, height: 48 }, [0, 0, 0]);
+    const c = await openConn(m, { refreshBaseMs: 150, initialRefreshMs: 20 });
+    try {
+      await c.capture({ maxAgeMs: 0 });
+      m.paint({ x: 0, y: 0, width: 64, height: 48 }, [200, 0, 0]);         // the screen before the action
+      m.holdFull = true;                                                     // its answer is delayed
+      const ac = new AbortController();
+      const p = c.capture({ maxAgeMs: 0 }, ac.signal);
+      for (let i = 0; i < 100 && m.heldCount() === 0; i++) await sleep(5);
+      assert.equal(m.heldCount(), 1);
+      if (how === 'cancelled') ac.abort();
+      await assert.rejects(p);
+      m.holdFull = false;
+      m.paint({ x: 0, y: 0, width: 64, height: 48 }, [0, 200, 0]);         // the screen after the action
+      // The mock writes the delayed red answer first, then the answer to this capture's request.
+      const f = await c.capture({ maxAgeMs: 0 });
+      assert.deepEqual(rgb(f.data, 64, 63, 47), [0, 200, 0], 'never the late pre-action red');
+    } finally { c.close(); await m.close(); }
+  });
+}
+
+test('a delayed pre-action answer split into a −308 update and a pixel update is skipped whole', async () => {
+  const m = await MockRfbServer.start({ width: 64, height: 48 });
+  m.paint({ x: 0, y: 0, width: 64, height: 48 }, [0, 0, 0]);
+  const c = await openConn(m);
+  try {
+    await c.capture({ maxAgeMs: 0 });
+    await sleep(5);
+    await c.capture({ maxAgeMs: 1 });                                      // warm: an incremental request is outstanding
+    await m.waitFor((ms) => ms.some((x) => x.type === 'fbur' && x.incremental));
+    m.holdIncremental = true;
+    m.paint({ x: 0, y: 0, width: 64, height: 48 }, [200, 0, 0]);          // the pre-action screen, its answer held
+    for (let i = 0; i < 100 && m.heldCount() === 0; i++) await sleep(5);
+    assert.equal(m.heldCount(), 1);
+    const sock = [...m.sockets][0]!;
+    sock.held.unshift(await m.buildUpdateFor([{ kind: 'eds', width: 64, height: 48, screens: m.screens }]));
+    await c.pointerEvent(0, 5, 5);                                         // the action
+    m.paint({ x: 0, y: 0, width: 64, height: 48 }, [0, 200, 0]);          // the screen after it
+    await sleep(50);
+    // On the wire after the refresh request: −308 alone, the red pixels, then the green answer.
+    const f = await c.capture({ maxAgeMs: 0 });
+    assert.deepEqual(rgb(f.data, 64, 63, 47), [0, 200, 0], 'the metadata-only update does not stand in for the stale pixels');
+  } finally { c.close(); await m.close(); }
+});
+
+test('consecutive strict captures: one request each once the first ambiguous one is settled', async () => {
+  const m = await MockRfbServer.start({ width: 64, height: 48 });
+  m.paint({ x: 0, y: 0, width: 64, height: 48 }, [5, 5, 5]);
+  const c = await openConn(m);
+  try {
+    await c.capture({ maxAgeMs: 0 });
+    await sleep(5);
+    await c.capture({ maxAgeMs: 1 });                                      // warm: the first strict capture is ambiguous
+    await m.waitFor((ms) => ms.some((x) => x.type === 'fbur' && x.incremental));
+    const full = () => m.requests().filter((r) => !r.incremental).length;
+    const per: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const before = full();
+      await c.capture({ maxAgeMs: 0 });
+      await sleep(20);
+      per.push(full() - before);
+    }
+    assert.ok(per[0]! <= 2, `first: ${per[0]}`);
+    assert.deepEqual(per.slice(1), [1, 1, 1], `requests per capture: ${per.join(', ')}`);
+  } finally { c.close(); await m.close(); }
+});
+
+test('a key event queued behind a slow write is never written once its signal aborts', async () => {
+  const m = await MockRfbServer.start({ width: 64, height: 48 });
+  const c = await openConn(m);
+  try {
+    await c.capture({ maxAgeMs: 0 });
+    const stream = (c as unknown as { stream: { write(d: Uint8Array): Promise<void> } }).stream;
+    const write = stream.write.bind(stream);
+    let open!: () => void;
+    const gate = new Promise<void>((r) => { open = r; });
+    stream.write = async (d) => { await gate; return write(d); };
+    const move = c.pointerEvent(0, 7, 7);
+    const ac = new AbortController();
+    const key = c.keyEvent(0x61, true, ac.signal);
+    ac.abort();
+    open();
+    await move;
+    await assert.rejects(key);
+    await m.waitFor((ms) => ms.some((x) => x.type === 'pointer'));
+    await sleep(50);
+    assert.deepEqual(m.keys(), [], 'the aborted key-down never reached the wire');
+  } finally { c.close(); await m.close(); }
+});

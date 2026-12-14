@@ -3,7 +3,7 @@ import type { Session, TargetHandle, ToolCall, ToolDefinition, ToolPack, ToolRes
 import type { PointerButton } from '../../api/facets.js';
 import type { Point } from '../../api/geometry.js';
 import type { FrameRecord, MoveOutcome, TargetStatus } from '../../api/services.js';
-import { err, isControlError } from '../../core/errors.js';
+import { err, isControlError, override } from '../../core/errors.js';
 import { FRAME_ID_PATTERN } from '../../core/frames/frame-store.js';
 import { TARGET_NAME } from '../../core/registry.js';
 import { f, type Infer } from '../../core/schema.js';
@@ -20,10 +20,24 @@ function need<T>(t: T | null): T {
 }
 
 function shotLine(name: string, rec: FrameRecord): string {
+  // A region is described in the caller's terms only: never by its source pixels (§6.1).
   const what = rec.kind === 'region'
-    ? `region ${rec.source.width}x${rec.source.height} at (${rec.source.x}, ${rec.source.y}) of display "${rec.display}"`
+    ? `a region of display "${rec.display}"`
     : `display "${rec.display}" (${rec.source.width}x${rec.source.height})`;
   return `${name}: screenshot of ${what}, shown at ${rec.image.width}x${rec.image.height}.\nMouse x and y are pixels of this image. frameId ${rec.id}`;
+}
+
+/**
+ * The second step of a call whose pointer move already went out: its failure is never "not sent"
+ * and never retryable, since a retry would move the pointer again (§4.2).
+ */
+async function afterMove<T>(moved: boolean, step: () => Promise<T>): Promise<T> {
+  try {
+    return await step();
+  } catch (e) {
+    if (moved && isControlError(e) && e.body.input === 'not_sent') throw override(e, { input: 'sent', retryable: false });
+    throw e;
+  }
 }
 
 /** Image pixels of the given frame for a source position, or null when it is outside that frame. */
@@ -139,7 +153,7 @@ const desktopScreenshot: ToolDefinition<Infer<typeof screenshotArgs>> = {
       text,
       structured: {
         target: t.name, frameId: rec.id, display: rec.display, kind: rec.kind,
-        image: rec.image, source: rec.source, screen: shot.picture.size ?? null,
+        image: rec.image, screen: shot.picture.size ?? null,
         scale: Math.round((rec.source.width / rec.image.width) * 1000) / 1000,
         freshness: shot.freshness, picture: shot.picture.state,
       },
@@ -280,11 +294,9 @@ const desktopMouseClick: ToolDefinition<Infer<typeof clickArgs>> = {
       record = m.record;
       o = await t.pointer.moveTo({ to: m.source, purpose: 'user', ...(args.tolerancePx !== undefined ? { tolerancePx: args.tolerancePx } : {}) }, call.signal);
     }
-    if (action === 'click') {
-      await t.pointer.click(b, count, call.signal);
-    } else {
-      await t.pointer.button(b, action === 'down', call.signal, call.session);
-    }
+    await afterMove(o !== null, () => action === 'click'
+      ? t.pointer.click(b, count, call.signal)
+      : t.pointer.button(b, action === 'down', call.signal, call.session));
     const pos = o ? imagePos(t, record, o.position) : null;
     const verb = action === 'click' ? (count === 1 ? 'clicked' : count === 2 ? 'double-clicked' : 'triple-clicked') : `sent ${b} ${action}`;
     const where = pos && record ? `at (${pos.x}, ${pos.y}) in frame ${record.id} (${describeOutcome(o!)})` : 'at the current pointer position';
@@ -315,11 +327,13 @@ const desktopMouseScroll: ToolDefinition<Infer<typeof scrollArgs>> = {
     const dx = args.dx ?? 0;
     // Refused before the move: an unsupported horizontal scroll must not move the pointer either.
     t.pointer.checkScroll({ dx, dy: args.dy });
+    let moved = false;
     if (at) {
       const m = t.frames.toSource(call.session, at, args.frameId);
       await t.pointer.moveTo({ to: m.source, purpose: 'user' }, call.signal);
+      moved = true;
     }
-    await t.pointer.scroll({ dx, dy: args.dy }, call.signal);
+    await afterMove(moved, () => t.pointer.scroll({ dx, dy: args.dy }, call.signal));
     return { text: `${t.name}: sent ${Math.abs(args.dy) + Math.abs(dx)} wheel detents (dy ${args.dy}${dx ? `, dx ${dx}` : ''}).`, structured: { target: t.name, dy: args.dy, dx } };
   },
 };

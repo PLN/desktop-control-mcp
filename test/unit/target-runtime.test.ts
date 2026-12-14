@@ -7,6 +7,7 @@ import type { Facets, KeyStroke } from '../../src/api/facets.js';
 import type { Session } from '../../src/api/frontend.js';
 import { vncBackend } from '../../src/backends/vnc/index.js';
 import { systemClock } from '../../src/core/clock.js';
+import { err } from '../../src/core/errors.js';
 import { silentLogger } from '../../src/core/log.js';
 import { ProcessRedactor } from '../../src/core/redact.js';
 import { parseRegistry } from '../../src/core/registry.js';
@@ -20,6 +21,8 @@ class FakeBackend implements TargetBackend {
   connectCalls = 0;
   readonly events: string[] = [];
   connectGate: Promise<void> | null = null;
+  /** Errors the next connects throw, one each. */
+  readonly connectErrors: unknown[] = [];
   keyUpGate: Promise<void> | null = null;
   private readonly listeners = new Map<string, Set<(p: unknown) => void>>();
   readonly facets: Facets = {
@@ -37,6 +40,7 @@ class FakeBackend implements TargetBackend {
   async connect(): Promise<void> {
     this.connectCalls++;
     if (this.connectGate) await this.connectGate;
+    if (this.connectErrors.length) throw this.connectErrors.shift();
     this.state = 'connected';
   }
   async disconnect(): Promise<void> { this.drop(); }
@@ -141,4 +145,17 @@ test('a hold whose release fails on a live connection stays held', async () => {
   assert.deepEqual(rt.gate.held().map((h) => h.id), ['key ControlLeft']);
   rel();
   await rt.shutdown();
+});
+
+test('a read whose connect fails once with UNREACHABLE is tried again at once, inside the backoff window; AUTH_FAILED is not', async () => {
+  const read = (rt: TargetRuntimeImpl) => rt.retryRead(live(), async () => { (await rt.acquire(live()))(); return 'pixels'; });
+  const a = runtime();
+  a.be.connectErrors.push(err('UNREACHABLE', 'connection refused', { cause: 'refused' }));
+  assert.equal(await read(a.rt), 'pixels');
+  assert.equal(a.be.connectCalls, 2);
+
+  const b = runtime();
+  b.be.connectErrors.push(err('AUTH_FAILED', 'wrong password', { cause: 'bad_password', retryable: false }));
+  await assert.rejects(read(b.rt), (e: { body?: { code?: string } }) => e.body?.code === 'AUTH_FAILED');
+  assert.equal(b.be.connectCalls, 1);
 });

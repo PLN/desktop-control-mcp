@@ -127,6 +127,11 @@ export class MockRfbServer {
   ignoreFull = false;
   /** Queue answers to incremental requests until releaseHeld(). */
   holdIncremental = false;
+  /**
+   * Queue answers to non-incremental requests, built from the framebuffer as it is now; they go out
+   * ahead of the next answer (or with releaseHeld()).
+   */
+  holdFull = false;
   connections = 0;
   /** Connections that completed the handshake (ServerInit sent). */
   initialized = 0;
@@ -419,6 +424,11 @@ export class MockRfbServer {
     if (r) rects.push(this.encoding === 'zrle' ? { kind: 'zrle', rect: r, sub: this.zrleSub } : { kind: 'raw', rect: r });
     const eds: MockRect = { kind: 'eds', width: this.width, height: this.height, screens: this.screens };
     if (this.edsOnFull && !this.edsSeparate) rects.push(eds);
+    if (this.holdFull) {
+      if (this.edsOnFull && this.edsSeparate) c.held.push(await this.buildUpdate(c, [eds]));
+      c.held.push(await this.buildUpdate(c, rects));
+      return;
+    }
     // Answers already queued for this client go first: the server writes its socket in order.
     if (c.held.length) this.releaseHeldFor(c);
     if (this.edsOnFull && this.edsSeparate) this.write(c, await this.buildUpdate(c, [eds]));

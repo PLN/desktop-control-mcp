@@ -1,5 +1,6 @@
 // One TargetRuntime per registry target (§4.1): lazy connect, idle linger, clean reconnect with a
 // cleanup record, no automatic retry after an authentication failure, passive probe.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BackendProbe, Capability, TargetBackend } from '../api/backend.js';
 import type { Clock, Gate, Logger, Redactor } from '../api/common.js';
 import type { ErrorBody } from '../api/errors.js';
@@ -25,6 +26,9 @@ export const AUTH_FAILURE_HOLD_MS = 30_000;
 export const PROBE_CACHE_MS = 5000;
 /** Releasing held input at shutdown, waiting for a running input call included, takes at most this long. */
 export const SHUTDOWN_BUDGET_MS = 2000;
+
+/** Marks the one retry of a read, which may connect inside the backoff window its first attempt opened. */
+const readRetry = new AsyncLocalStorage<TargetRuntimeImpl>();
 
 function abortedController(reason: unknown): AbortController {
   const c = new AbortController();
@@ -152,7 +156,7 @@ export class TargetRuntimeImpl implements TargetHandle {
       throw withRetry(this.authFailure.error, Math.ceil(this.authFailure.until - now));
     }
     if (this.connecting || this.backend.session().state !== 'connected') {
-      if (!this.connecting && this.backoff && now < this.backoff.until) {
+      if (!this.connecting && this.backoff && now < this.backoff.until && readRetry.getStore() !== this) {
         throw withRetry(this.backoff.error, Math.ceil(this.backoff.until - now));
       }
       await raceSignal(this.connectShared(), signal);
@@ -332,17 +336,21 @@ export class TargetRuntimeImpl implements TargetHandle {
   }
 
   /**
-   * A read (a capture) that failed because the connection was lost is tried once more on a new one
-   * (§4.2). Never for authentication failures, and never for input.
+   * A read (a capture) that failed because the connection was lost, or because its own connect
+   * attempt failed transiently (UNREACHABLE, SESSION_LOST), is tried once more on a new connection
+   * (§4.2). That one retry may connect inside the backoff window the first attempt opened. Never for
+   * authentication failures, never for a refusal by the backoff window itself, and never for input.
    */
   async retryRead<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
     try {
       return await fn();
     } catch (e) {
       const ce = toControlError(e, this.deps.redactor);
-      if (signal.aborted || this.shuttingDown || ce.body.code !== 'SESSION_LOST') throw e;
-      this.log.info('a read failed on a lost connection; trying once more', { target: this.name, cause: ce.body.cause });
-      return fn();
+      if (signal.aborted || this.shuttingDown) throw e;
+      if (ce.body.code !== 'SESSION_LOST' && ce.body.code !== 'UNREACHABLE') throw e;
+      if (ce.body.retryAfterMs !== undefined) throw e;      // refused by the backoff window: no attempt was made
+      this.log.info('a read failed on a lost or failed connection; trying once more', { target: this.name, code: ce.body.code, cause: ce.body.cause });
+      return readRetry.run(this, fn);
     }
   }
 

@@ -15,6 +15,30 @@ async function withHarness(o: Parameters<typeof startHarness>[0], fn: (h: Harnes
 }
 const runtime = (h: Harness) => h.core.runtimes.get('lab')!;
 
+/**
+ * Holds the matching writes of the current vnc connection until open(); a held write then settles
+ * without error even when its connection is gone (a write that completes late).
+ */
+function holdWrites(h: Harness, match: (d: Uint8Array) => boolean): { open: () => void; hit: () => boolean } {
+  const stream = (runtime(h).backend as unknown as { conn: { stream: { write(d: Uint8Array): Promise<void> } } }).conn.stream;
+  const write = stream.write.bind(stream);
+  let open!: () => void;
+  const gate = new Promise<void>((r) => { open = r; });
+  let hit = false;
+  stream.write = async (d) => {
+    if (!match(d)) return write(d);
+    hit = true;
+    await gate;
+    try { await write(d); } catch { /* the connection is gone */ }
+  };
+  return { open, hit: () => hit };
+}
+const isKey = (d: Uint8Array, down: boolean, keysym: number) => d[0] === 4 && d[1] === (down ? 1 : 0) && new DataView(d.buffer, d.byteOffset, d.byteLength).getUint32(4) === keysym;
+async function until(pred: () => boolean): Promise<void> {
+  for (let i = 0; i < 400 && !pred(); i++) await sleep(5);
+  assert.ok(pred(), 'condition not reached');
+}
+
 test('a held button across a live resize: release_all releases it at the clamped position, the next move has a clear mask', async () => {
   await withHarness({}, async (h) => {
     ok(await h.call('desktop_screenshot', {}));
@@ -217,5 +241,99 @@ test('a secret ending in a backslash or holding a quote is redacted from tool er
     const all = [r.text, JSON.stringify(r.structured), ...h.logs];
     for (const t of all) assert.ok(!t.includes(secret) && !t.includes(JSON.stringify(secret).slice(1, -1)), `leaked: ${t}`);
     for (const l of h.logs) JSON.parse(l);
+  });
+});
+
+test('typing cancelled between the key-down and key-up of a client-Shift character releases both keys at once', async () => {
+  await withHarness({ vnc: { keyboard: { shift: 'client' } } }, async (h) => {
+    ok(await h.call('desktop_screenshot', {}));
+    const held = holdWrites(h, (d) => isKey(d, true, XK.A));
+    const ac = new AbortController();
+    const p = h.core.router.callTool(h.session, 'desktop_type', { text: 'A' }, ac.signal);
+    await until(held.hit);
+    ac.abort();
+    held.open();
+    const e = errorOf(await p);
+    assert.notEqual(e.input, 'not_sent');
+    assert.equal(e.retryable, false);
+    await h.mock.waitFor(() => h.mock.keys().length === 4);
+    await sleep(50);
+    assert.deepEqual(h.mock.keys(), [kd(XK.Shift_L), kd(XK.A), ku(XK.A), ku(XK.Shift_L)]);
+  });
+});
+
+test('a button-down write that settles after a reconnect does not set the new connection\'s button mask', async () => {
+  await withHarness({}, async (h) => {
+    ok(await h.call('desktop_screenshot', {}));
+    ok(await h.call('desktop_mouse_move', { x: 10, y: 10 }));
+    const held = holdWrites(h, (d) => d[0] === 5 && (d[1]! & 1) === 1);
+    const p = h.call('desktop_mouse_click', { action: 'down' });
+    await until(held.hit);
+    h.mock.kick();
+    await until(() => runtime(h).backend.session().state === 'disconnected');
+    ok(await h.call('desktop_screenshot', {}));                            // generation 2
+    held.open();                                                           // generation 1's press settles now
+    await p;
+    const n = h.mock.pointers().length;
+    ok(await h.call('desktop_mouse_move', { x: 20, y: 20 }));
+    await h.mock.waitFor(() => h.mock.pointers().length > n);
+    assert.deepEqual(h.mock.pointers().at(-1), { mask: 0, x: 20, y: 20 }, 'a plain move, not a drag');
+  });
+});
+
+test('a click cancelled after its move went out is reported as sent and not retryable, and no press follows', async () => {
+  await withHarness({}, async (h) => {
+    ok(await h.call('desktop_screenshot', {}));
+    const held = holdWrites(h, (d) => d[0] === 5 && d[1] === 0);
+    const ac = new AbortController();
+    const p = h.core.router.callTool(h.session, 'desktop_mouse_click', { x: 30, y: 30 }, ac.signal);
+    await until(held.hit);
+    ac.abort();
+    held.open();
+    const e = errorOf(await p);
+    assert.notEqual(e.input, 'not_sent');
+    assert.equal(e.retryable, false);
+    await sleep(50);
+    assert.deepEqual(h.mock.pointers(), [{ mask: 0, x: 30, y: 30 }]);
+  });
+});
+
+test('a press at a reported position survives a live resize: release_all releases it at the clamped position', async () => {
+  await withHarness({ vnc: { pointerPos: true } }, async (h) => {
+    ok(await h.call('desktop_screenshot', {}));
+    await h.mock.sendUpdate([{ kind: 'pointerpos', x: 300, y: 150 }]);
+    await until(() => runtime(h).backend.facets.pointer?.reportedPosition?.() != null);
+    ok(await h.call('desktop_mouse_click', { action: 'down' }));
+    await h.mock.waitFor(() => h.mock.pointers().length === 1);
+    assert.deepEqual(h.mock.pointers()[0], { mask: 1, x: 300, y: 150 });
+    const epoch = runtime(h).epoch();
+    await h.mock.resize(64, 48, 'desktopsize');
+    await until(() => runtime(h).epoch() !== epoch);
+    const r = ok(await h.call('desktop_release_all', {}));
+    assert.deepEqual((r.structured as { released: string[] }).released, ['button left']);
+    await h.mock.waitFor(() => h.mock.pointers().length === 2);
+    assert.deepEqual(h.mock.pointers()[1], { mask: 0, x: 63, y: 47 });
+  });
+});
+
+test('a region screenshot during which the display layout changes is refused as stale', async () => {
+  await withHarness({}, async (h) => {
+    ok(await h.call('desktop_screenshot', {}));
+    h.mock.edsOnFull = true;                                               // the answer reports a new screen list
+    h.mock.screens = [{ id: 1, x: 0, y: 0, width: 160, height: 200, flags: 0 }, { id: 2, x: 160, y: 0, width: 160, height: 200, flags: 0 }];
+    const e = errorOf(await h.call('desktop_screenshot', { region: { x: 0, y: 0, width: 50, height: 50 } }));
+    assert.equal(e.code, 'FRAME_STALE');
+    assert.equal(e.cause, 'layout_changed');
+  });
+});
+
+test('a region screenshot is described in image terms only: no source rectangle in its text or structured output', async () => {
+  await withHarness({}, async (h) => {
+    ok(await h.call('desktop_screenshot', { maxWidth: 160 }));             // 320x200 shown at 160x100
+    const r = ok(await h.call('desktop_screenshot', { region: { x: 10, y: 20, width: 30, height: 40 } }));
+    const s = r.structured as Record<string, unknown>;
+    assert.equal(s.kind, 'region');
+    assert.ok(!('source' in s), JSON.stringify(s));
+    assert.ok(!/\(\d+, \d+\)/.test(r.text), r.text);                         // the source origin was (20, 40)
   });
 });

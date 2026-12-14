@@ -105,10 +105,15 @@ export class RfbConnection {
   private refreshTail: Promise<void> = Promise.resolve();
   private activeRefreshed = 0;
   /**
-   * Until then, an answer to a non-incremental request this connection wrote twice may still be on
-   * its way: a refreshed capture that starts before it treats the next update as ambiguous.
+   * An answer to a non-incremental request that no capture collected may still be on its way: a
+   * refreshed capture that was cancelled or timed out after writing its request, or one that wrote a
+   * second request and completed on an update that began before that request was written. A refreshed
+   * capture that starts while this is set treats the next update as ambiguous. It is cleared by the
+   * first pixel update that begins at or after strayFrom while no refreshed capture runs, and by the
+   * completion of a refreshed capture that leaves nothing uncollected.
    */
-  private strayUntil = 0;
+  private strayPending = false;
+  private strayFrom = 0;
   private measuredRefreshMs: number;
   private requestsWritten = 0;
 
@@ -199,9 +204,10 @@ export class RfbConnection {
 
   /* ---- input ------------------------------------------------------------------------------ */
 
-  keyEvent(keysym: number, down: boolean): Promise<void> { return this.send(keyEvent(down, keysym)); }
-  pointerEvent(mask: number, x: number, y: number): Promise<void> { return this.send(pointerEvent(mask, x, y)); }
-  clientCutText(latin1: Uint8Array): Promise<void> { return this.send(clientCutText(latin1)); }
+  // An input event whose signal aborts while it waits behind earlier writes is never written.
+  keyEvent(keysym: number, down: boolean, signal?: AbortSignal): Promise<void> { return this.send(keyEvent(down, keysym), undefined, signal); }
+  pointerEvent(mask: number, x: number, y: number, signal?: AbortSignal): Promise<void> { return this.send(pointerEvent(mask, x, y), undefined, signal); }
+  clientCutText(latin1: Uint8Array, signal?: AbortSignal): Promise<void> { return this.send(clientCutText(latin1), undefined, signal); }
 
   /** A deliberate close: what was written is flushed before the stream ends. */
   close(): void {
@@ -328,23 +334,29 @@ export class RfbConnection {
     // (§8.1.5). The offset is taken in the same synchronous step as the write: an answer that comes
     // back before the write's promise settles is still counted.
     let fromOffset = Infinity;
+    let lastWriteOffset = Infinity;
     let writtenAt = 0;
-    // An incremental request (or a second answer to an earlier refresh) was outstanding when this
-    // request was written: the first update after the write may answer that one, with pixels from
+    let written = 0;
+    let completed = false;
+    // A request still queued behind other writes when the capture ends is dropped, not written.
+    const writes = new AbortController();
+    // An incremental request, or an answer no capture collected, was outstanding when this request
+    // was written: the first pixel update after the write may answer that one, with pixels from
     // before the action. It is discarded, and the region is requested again, which also covers a
     // server that answered both requests with one update.
     let ambiguous = false;
     let skipping: number | null = null;
     let reRequested = false;
-    const request = () => {
-      this.requestsWritten++;
-      return this.send(framebufferUpdateRequest(false, r.x, r.y, r.width, r.height), () => {
+    const request = () =>
+      this.send(framebufferUpdateRequest(false, r.x, r.y, r.width, r.height), () => {
+        this.requestsWritten++;
+        written++;
+        lastWriteOffset = this.stream.bytesReceived;
         if (fromOffset !== Infinity) return;
-        fromOffset = this.stream.bytesReceived;
+        fromOffset = lastWriteOffset;
         writtenAt = this.now();
-        ambiguous = this.incrementalOutstanding || this.now() < this.strayUntil;
-      });
-    };
+        ambiguous = this.incrementalOutstanding || this.strayPending;
+      }, writes.signal);
     return this.wait<void>(signal, deadline, () =>
       new RfbError('TIMEOUT', 'frame_refresh', `the VNC server did not refresh the screen within ${Math.round(deadline)} ms`,
         { covered: Math.round(coverage.fraction() * 1000) / 1000, region: r }),
@@ -353,14 +365,17 @@ export class RfbConnection {
       return {
         begin: (offset) => { if (ambiguous && skipping === null && offset >= fromOffset) skipping = offset; },
         rect: (rect, offset) => { if (offset >= fromOffset && offset !== skipping) coverage.add(rect); },
-        end: (_pixels, offset) => {
+        end: (pixels, offset) => {
           if (offset < fromOffset) {
-            // Started before the write: the answer to whatever was outstanding.
-            ambiguous = false;
+            // Started before the write: the answer to whatever was outstanding. A metadata-only
+            // update (a −308 sent on its own) is not that answer; its pixels may still follow.
+            if (pixels) ambiguous = false;
             return;
           }
           if (offset === skipping) {
             skipping = null;
+            // Metadata only: still ambiguous, so the next update is the one skipped.
+            if (!pixels) return;
             ambiguous = false;
             reRequested = true;
             request().catch(fail);
@@ -369,13 +384,27 @@ export class RfbConnection {
           if (coverage.complete()) {
             const sample = this.now() - writtenAt;
             this.measuredRefreshMs = 0.7 * this.measuredRefreshMs + 0.3 * sample;
-            this.strayUntil = reRequested ? this.now() + deadline : 0;
+            completed = true;
+            // A second request whose answer cannot be this update (it began before that request was
+            // written) is still owed: the next refreshed capture must not take it as its own.
+            if (reRequested && written === 2 && offset < lastWriteOffset) this.markStray(lastWriteOffset);
+            else this.strayPending = false;
             done();
           }
         },
         resize: () => fail(new Restart()),
+        cleanup: () => {
+          writes.abort();
+          // Cancelled, timed out or restarted after a request went out: its answer may still come.
+          if (!completed && written > 0) this.markStray(fromOffset);
+        },
       };
     });
+  }
+
+  private markStray(from: number): void {
+    this.strayFrom = this.strayPending ? Math.min(this.strayFrom, from) : from;
+    this.strayPending = true;
   }
 
   /** Registers an update listener until it settles; handles abort, timeout and connection loss. */
@@ -522,6 +551,8 @@ export class RfbConnection {
     if (pixels) {
       this.seq_++;
       this.confirmedAt = this.now();
+      // Pixels while no refreshed capture runs: an answer nobody collected has now arrived.
+      if (this.strayPending && this.activeRefreshed === 0 && offset >= this.strayFrom) this.strayPending = false;
     }
     if (!this.ready && this.epochCoverage.complete()) this.ready = true;
     this.incrementalOutstanding = false;
@@ -583,11 +614,16 @@ export class RfbConnection {
 
   /* ---- plumbing --------------------------------------------------------------------------- */
 
-  /** Serialised writes. beforeWrite runs in the same synchronous step as the stream write. */
-  private send(data: Uint8Array, beforeWrite?: () => void): Promise<void> {
+  /**
+   * Serialised writes. beforeWrite runs in the same synchronous step as the stream write. A write
+   * whose signal has aborted by the time its turn comes is dropped: nothing of it reaches the wire.
+   */
+  private send(data: Uint8Array, beforeWrite?: () => void, signal?: AbortSignal): Promise<void> {
     if (this.closedError) return Promise.reject(this.closedError);
+    if (signal?.aborted) return Promise.reject(abortError(signal));
     const p = this.writeChain.then(() => {
       if (this.closedError) throw this.closedError;
+      if (signal?.aborted) throw abortError(signal);
       beforeWrite?.();
       return this.stream.write(data);
     });

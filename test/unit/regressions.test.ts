@@ -29,6 +29,25 @@ test('scrubValue: secrets with a backslash (also trailing) or a quote are redact
   for (const s of secrets) assert.ok(!text.includes(s) && !text.includes(JSON.stringify(s).slice(1, -1)), `leaked ${s}: ${text}`);
 });
 
+test('scrubValue: an Error name is scrubbed too', () => {
+  const r = new ProcessRedactor();
+  r.add('n4me_secret');
+  const e = new Error('plain message');
+  e.name = 'Failure n4me_secret';
+  const text = JSON.stringify(scrubValue({ error: e }, r));
+  assert.ok(!text.includes('n4me_secret'), text);
+});
+
+test('scrubValue: a shared object that is not a cycle is serialised wherever it appears; a cycle is still cut', () => {
+  const r = new ProcessRedactor();
+  const shared = { endpoint: 'h:5900' };
+  const clean = scrubValue({ a: shared, b: shared, list: [shared, shared] }, r) as Record<string, unknown>;
+  assert.deepEqual(clean, { a: shared, b: shared, list: [shared, shared] });
+  const loop: Record<string, unknown> = { name: 'loop' };
+  loop.self = loop;
+  assert.deepEqual(scrubValue(loop, r), { name: 'loop', self: '[circular]' });
+});
+
 test('the JSON logger scrubs values before serialising: valid lines, no secret in any form', () => {
   const r = new ProcessRedactor();
   const secret = 'pw"with\\end\\';

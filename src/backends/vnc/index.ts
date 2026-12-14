@@ -64,6 +64,11 @@ export class VncTargetBackend implements TargetBackend {
    * framebuffer. Only releases use it; a press or a wheel event still needs a known position.
    */
   private releasePos: Point | null = null;
+  /**
+   * Keysyms a cancelled or failed typing call left down and could not release: their key-ups go out
+   * first on the next connection, before anything else is written on it.
+   */
+  private readonly owedKeyUps = new Set<number>();
   private readonly listeners = new Map<keyof BackendEvents, Set<Listener<keyof BackendEvents>>>();
   private deliberateClose = false;
   private readonly endpoint: string;
@@ -151,6 +156,14 @@ export class VncTargetBackend implements TargetBackend {
     this.lastPos = null;          // starts as null on every connection (§8.1.6)
     this.releasePos = null;
     this.lastEpoch = conn.epoch;
+    if (this.owedKeyUps.size) {
+      const owed = [...this.owedKeyUps].reverse();
+      this.owedKeyUps.clear();
+      const signal = cleanupSignal();
+      for (const keysym of owed) {
+        conn.keyEvent(keysym, false, signal).catch(() => { this.owedKeyUps.add(keysym); });
+      }
+    }
     conn.on('resize', ({ width, height, epoch }) => {
       this.lastEpoch = epoch;
       if (this.mask !== 0) {
@@ -268,7 +281,7 @@ export class VncTargetBackend implements TargetBackend {
     if (stroke.down) {
       const keysym = this.mapper.downKeysym(stroke.code);
       try {
-        await this.writeInput(conn, signal, () => conn.keyEvent(keysym, true));
+        await this.writeInput(conn, signal, (s) => conn.keyEvent(keysym, true, s));
       } catch (e) {
         // A key-down that may have arrived is remembered, so its key-up repeats this keysym.
         if (!(isControlError(e) && e.body.input === 'not_sent')) this.mapper.noteDown(stroke.code, keysym);
@@ -278,7 +291,7 @@ export class VncTargetBackend implements TargetBackend {
       return;
     }
     const keysym = this.mapper.upKeysym(stroke.code);
-    await this.writeInput(conn, signal, () => conn.keyEvent(keysym, false));
+    await this.writeInput(conn, signal, (s) => conn.keyEvent(keysym, false, s));
     this.mapper.noteUp(stroke.code);
   }
 
@@ -287,22 +300,34 @@ export class VncTargetBackend implements TargetBackend {
     const chars = [...req.text];
     // A Shift the caller holds stays held: the characters are not wrapped in a Shift of our own.
     const policy = this.mapper.shiftHeld() ? 'server' : this.cfg.shift;
+    // Keysyms this call pressed (or may have pressed) and not yet released, in order.
+    const down: number[] = [];
     for (let i = 0; i < chars.length; i++) {
       if (signal.aborted) throw this.aborted(signal, i > 0, `typing was cancelled after ${i} of ${chars.length} characters`, { charsSent: i });
       const events = charEvents(chars[i]!, policy, this.host.layout);
-      let shiftTried = false;
       for (const [k, ev] of events.entries()) {
-        if (ev.keysym === XK_Shift_L && ev.down) shiftTried = true;
         try {
-          await this.writeInput(conn, signal, () => conn.keyEvent(ev.keysym, ev.down), i > 0 || k > 0);
+          await this.writeInput(conn, signal, (s) => conn.keyEvent(ev.keysym, ev.down, s), i > 0 || k > 0);
         } catch (e) {
           const ce = isControlError(e) ? e : this.mapError(e, 'type');
-          const maybeSent = ce.body.input !== 'not_sent' || k > 0;
-          const unreleased = shiftTried && maybeSent ? ['key ShiftLeft'] : [];
+          // Only a failed write may have delivered this event: such a key-down is released below
+          // too. A key-up that failed stays owed, since it may not have arrived.
+          if (ev.down && ce.body.code === 'INPUT_STATE_UNKNOWN') down.push(ev.keysym);
+          const stuck = await this.releaseTyped(conn, down);
+          const unreleased = stuck.includes(XK_Shift_L) ? ['key ShiftLeft'] : [];
           throw annotate(ce, {
             ...(i > 0 || k > 0 ? { retryable: false } : {}),
-            details: { charsSent: i, ...(unreleased.length ? { unreleased } : {}), ...(ev.down && k < events.length - 1 && maybeSent ? { keysymPossiblyDown: ev.keysym } : {}) },
+            details: {
+              charsSent: i,
+              ...(unreleased.length ? { unreleased } : {}),
+              ...(stuck.length ? { keysymsNotReleased: stuck.map((x) => `0x${x.toString(16)}`) } : {}),
+            },
           });
+        }
+        if (ev.down) down.push(ev.keysym);
+        else {
+          const j = down.lastIndexOf(ev.keysym);
+          if (j >= 0) down.splice(j, 1);
         }
       }
       if (i < chars.length - 1 && req.interKeyDelayMs > 0) {
@@ -316,6 +341,31 @@ export class VncTargetBackend implements TargetBackend {
     return { chars: chars.length, delivery: 'sent', drainMs: 0 };
   }
 
+  /**
+   * Key-ups, last pressed first, for the keys a typing call left down when it stopped part way. They
+   * go out at once on the call's own connection with a cleanup signal of their own; whatever cannot
+   * be written there is owed and released first on the next connection. Returns those keysyms.
+   */
+  private async releaseTyped(conn: RfbConnection, down: readonly number[]): Promise<number[]> {
+    const stuck: number[] = [];
+    const signal = cleanupSignal();
+    for (const keysym of [...down].reverse()) {
+      if (this.conn !== conn || conn.isClosed) { stuck.push(keysym); continue; }
+      try {
+        await conn.keyEvent(keysym, false, signal);
+      } catch {
+        stuck.push(keysym);
+      }
+    }
+    for (const keysym of stuck) this.owedKeyUps.add(keysym);
+    if (stuck.length) {
+      this.host.log.warn('typing stopped with keys down that could not be released; they are released on the next connection', {
+        target: this.host.target, keysyms: stuck.map((x) => `0x${x.toString(16)}`),
+      });
+    }
+    return stuck;
+  }
+
   /* ---- pointer ---------------------------------------------------------------------------- */
 
   private async moveAbsolute(to: Point, signal: AbortSignal): Promise<void> {
@@ -323,8 +373,9 @@ export class VncTargetBackend implements TargetBackend {
     const x = Math.min(Math.max(0, Math.round(to.x)), Math.max(0, conn.width - 1));
     const y = Math.min(Math.max(0, Math.round(to.y)), Math.max(0, conn.height - 1));
     const mask = this.mask;
-    await this.writeInput(conn, signal, () => conn.pointerEvent(mask, x, y));
-    this.lastPos = { x, y };
+    await this.writeInput(conn, signal, (s) => conn.pointerEvent(mask, x, y, s));
+    // A write that settles after the connection was replaced says nothing about the new one.
+    if (this.conn === conn) this.lastPos = { x, y };
   }
 
   /** Every PointerEvent carries a position: the last one sent, else a reported one, never (0, 0). */
@@ -344,8 +395,12 @@ export class VncTargetBackend implements TargetBackend {
     if (down) {
       const pos = this.position();
       const mask = this.mask | bit;
-      await this.writeInput(conn, signal, () => conn.pointerEvent(mask, pos.x, pos.y));
-      this.mask = mask;
+      await this.writeInput(conn, signal, (s) => conn.pointerEvent(mask, pos.x, pos.y, s));
+      if (this.conn === conn) {
+        this.mask = mask;
+        // The press went out at this position (perhaps a reported one): a resize clamps it for the release.
+        this.lastPos = pos;
+      }
       return;
     }
     // A release is our intent from here on: no later event carries the bit, so the first pointer
@@ -354,8 +409,8 @@ export class VncTargetBackend implements TargetBackend {
     this.mask = mask;
     const pos = this.lastPos ?? this.releasePos ?? this.reportedPosition()?.at ?? null;
     if (!pos) this.position();                // throws POINTER_POSITION_UNKNOWN
-    await this.writeInput(conn, signal, () => conn.pointerEvent(mask, pos!.x, pos!.y));
-    if (mask === 0) this.releasePos = null;
+    await this.writeInput(conn, signal, (s) => conn.pointerEvent(mask, pos!.x, pos!.y, s));
+    if (mask === 0 && this.conn === conn) this.releasePos = null;
   }
 
   private async scroll(by: Delta, signal: AbortSignal): Promise<void> {
@@ -370,8 +425,8 @@ export class VncTargetBackend implements TargetBackend {
     let sent = 0;
     for (const bit of detents) {
       if (signal.aborted) throw this.aborted(signal, sent > 0, `scrolling was cancelled after ${sent} detents`, { detentsSent: sent });
-      await this.writeInput(conn, signal, () => conn.pointerEvent(this.mask | bit, pos.x, pos.y), sent > 0);
-      await this.writeInput(conn, cleanupSignal(), () => conn.pointerEvent(this.mask, pos.x, pos.y), true);
+      await this.writeInput(conn, signal, (s) => conn.pointerEvent(this.mask | bit, pos.x, pos.y, s), sent > 0);
+      await this.writeInput(conn, cleanupSignal(), (s) => conn.pointerEvent(this.mask, pos.x, pos.y, s), true);
       sent++;
     }
   }
@@ -395,7 +450,7 @@ export class VncTargetBackend implements TargetBackend {
       throw err('CLIPBOARD_TOO_LARGE', `the text is ${bytes.length} bytes; RFB cut text is capped at ${MAX_CUT_TEXT}`, { input: 'not_sent', details: { limit: MAX_CUT_TEXT } });
     }
     const conn = this.requireConn('not_sent');
-    await this.writeInput(conn, signal, () => conn.clientCutText(bytes));
+    await this.writeInput(conn, signal, (s) => conn.clientCutText(bytes, s));
   }
 
   /* ---- plumbing --------------------------------------------------------------------------- */
@@ -412,9 +467,10 @@ export class VncTargetBackend implements TargetBackend {
    * An input write on the connection the operation started on. A failure before any byte of this
    * call could have left is SESSION_LOST (or the abort reason) with input not_sent; once earlier
    * events of the call were written it is not retryable. A failure of the write itself is
-   * INPUT_STATE_UNKNOWN: never retried (§4.2).
+   * INPUT_STATE_UNKNOWN: never retried (§4.2). The write gets the signal: one that aborts while it
+   * waits behind earlier writes is dropped by the connection and reported as not sent.
    */
-  private async writeInput(conn: RfbConnection, signal: AbortSignal, write: () => Promise<void>, alreadySent = false): Promise<void> {
+  private async writeInput(conn: RfbConnection, signal: AbortSignal, write: (signal: AbortSignal) => Promise<void>, alreadySent = false): Promise<void> {
     if (signal.aborted) throw this.aborted(signal, alreadySent, 'the call was cancelled before this input was sent');
     if (conn.isClosed || this.conn !== conn) {
       throw err('SESSION_LOST', 'the connection to the VNC server is closed', {
@@ -422,8 +478,11 @@ export class VncTargetBackend implements TargetBackend {
       });
     }
     try {
-      await write();
+      await write(signal);
     } catch (e) {
+      if (signal.aborted && (e === signal.reason || (isRfbError(e) && e.code === 'ABORTED'))) {
+        throw this.aborted(signal, alreadySent, 'the call was cancelled before this input was sent');
+      }
       throw err('INPUT_STATE_UNKNOWN', 'the connection failed while input was being written; it may or may not have arrived', {
         target: this.host.target, cause: 'reset_after_send', input: 'unknown',
         next: [{ tool: 'desktop_release_all', args: { target: this.host.target } }, { tool: 'desktop_screenshot', args: { target: this.host.target } }],

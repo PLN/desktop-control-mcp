@@ -99,21 +99,27 @@ export function stripUrlCredentials(text: string): string {
  * break the document when a secret ends in a backslash.
  */
 export function scrubValue<T>(value: T, redactor: Redactor): T {
-  const seen = new WeakSet<object>();
+  // Only the objects on the current path: a shared, non-circular object is serialised wherever it
+  // appears, and only a true cycle becomes '[circular]'.
+  const ancestors = new Set<object>();
   const walk = (v: unknown): unknown => {
     if (typeof v === 'string') return redactor.scrub(v);
     if (v === null || typeof v !== 'object') return v;
     if (v instanceof Uint8Array) return v;
-    if (seen.has(v)) return '[circular]';
-    seen.add(v);
-    if (v instanceof Error) {
-      const body = (v as { body?: unknown }).body;
-      return { name: v.name, message: redactor.scrub(v.message), ...(body !== undefined ? { body: walk(body) } : {}) };
+    if (ancestors.has(v)) return '[circular]';
+    ancestors.add(v);
+    try {
+      if (v instanceof Error) {
+        const body = (v as { body?: unknown }).body;
+        return { name: redactor.scrub(v.name), message: redactor.scrub(v.message), ...(body !== undefined ? { body: walk(body) } : {}) };
+      }
+      if (Array.isArray(v)) return v.map(walk);
+      const out: Record<string, unknown> = {};
+      for (const [k, x] of Object.entries(v)) out[redactor.scrub(k)] = walk(x);
+      return out;
+    } finally {
+      ancestors.delete(v);
     }
-    if (Array.isArray(v)) return v.map(walk);
-    const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(v)) out[redactor.scrub(k)] = walk(x);
-    return out;
   };
   return walk(value) as T;
 }
