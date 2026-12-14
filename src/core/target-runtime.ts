@@ -122,6 +122,11 @@ export class TargetRuntimeImpl implements TargetHandle {
       unreleased,
       live: () => this.liveCtl.signal,
       cleared,
+      capture: (req, signal) => this.frames.raw(req, signal),
+      fidelity: () => backend.facets.screen?.fidelity ?? 'lossless',
+      settleMs: () => this.config.pointer.settleMs ?? backend.facets.screen?.latencyHintMs ?? 50,
+      lock: this.lock,
+      ...(this.config.adjacentMonitors ? { adjacentMonitors: this.config.adjacentMonitors } : {}),
     });
     this.clipboard = new ClipboardServiceImpl(this.name, clock, () => backend.facets.clipboard, this.keyboard);
     // A power action changes what a connection attempt finds: no backoff or probe from before it applies.

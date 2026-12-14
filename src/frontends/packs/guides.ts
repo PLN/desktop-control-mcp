@@ -86,8 +86,10 @@ const GUIDES: readonly Guide[] = [
     description: 'Targets whose pointer moves relatively',
     applies: (fleet) => anyTarget(fleet, (t) => t.capabilities.has('pointer.relative')),
     body: () => [
-      'Some targets move the pointer by relative steps, like a physical mouse, so the server has to know where the cursor is and how far a step goes.',
-      'Click results carry a confidence. When it is low, or a click lands beside its target, check the position in a screenshot before clicking again.',
+      'Some targets move the pointer by relative steps, like a physical mouse (a VM without a USB tablet, firmware and installers). The server then watches the cursor: before a click it jogs the pointer a little and back, and compares screenshots to see where the cursor really is. A verified click takes about 1 to 2.5 s.',
+      'desktop_pointer_locate finds a cursor that was moved away or is off screen (at most 40 s). desktop_pointer_calibrate measures how far a step goes; a drag (desktop_mouse_drag) on such a target needs it first.',
+      'A click is refused (POINTER_NOT_CONVERGED) rather than sent to the wrong place. cause "hotspot_uncertain": the cursor is a hand or another shape whose tip is uncertain by a few pixels; repeat the click with the tolerancePx the error names if the element is large enough. cause "residual": the pointer did not get there; calibrate and try again.',
+      'POINTER_NOT_FOUND means the cursor never showed: an application may hide it, the display may draw it in a hardware plane, or input may not reach the machine. desktop_status shows what the server knows.',
       'desktop_mouse_move { dx, dy } moves by pixels of your latest screenshot; strictRelative: true sends raw device counts.',
     ].join('\n'),
   },

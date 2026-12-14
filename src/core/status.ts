@@ -63,6 +63,8 @@ export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signa
       ...(frameId ? { frameId } : {}),
       confidence: position ? track.confidence : 'unknown',
       ...(position && track.uncertaintyPx !== null ? { uncertaintyPx: track.uncertaintyPx } : {}),
+      // Relative targets: the learned px per count of each step profile (x axis; §5.4).
+      ...(rt.capabilities.has('pointer.relative') ? { gain: { cruise: round2(track.gain.cruise.x), fine: round2(track.gain.fine.x) } } : {}),
       ...(facets.pointer && (facets.pointer.absoluteAccuracy ?? 'exact') === 'exact' && facets.pointer.mode().native.includes('absolute') ? { absoluteMap: 'identity' as const } : {}),
     },
     idle: {
@@ -109,4 +111,8 @@ function verdict(reachable: boolean, picture: PictureReading, session: string, h
     case 'no_signal': return 'no signal: no picture, and the reason could not be read';
     default: return `reachable; picture state unknown${heldNote}`;
   }
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
 }

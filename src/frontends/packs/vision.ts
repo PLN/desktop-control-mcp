@@ -1,10 +1,11 @@
 // The `vision` tool pack (§6.4, §9.2): what the screen says, clicking it, and waiting for it.
 import type { FleetHandle, TargetHandle, ToolCall, ToolDefinition, ToolPack, ToolResult } from '../../api/frontend.js';
 import type { PointerButton, RawImage } from '../../api/facets.js';
-import type { FrameRecord, OcrResult, OcrWord } from '../../api/services.js';
+import type { FrameRecord, MoveOutcome, OcrResult, OcrWord } from '../../api/services.js';
 import { systemClock } from '../../core/clock.js';
 import { err } from '../../core/errors.js';
 import { findPhrase, type TextMatch } from '../../core/ocr/match.js';
+import { convergenceError } from './core.js';
 import { f, type Infer } from '../../core/schema.js';
 import { DEFAULT_WAIT_MS, MAX_WAIT_MS, waitFor, type WaitCondition } from '../../core/wait.js';
 import {
@@ -146,11 +147,18 @@ const desktopClickText: ToolDefinition<Infer<typeof clickTextArgs>> = {
       });
     }
     const m = matches[(args.nth ?? 1) - 1]!;
-    const tolerancePx = Math.max(t.options.tolerancePx, Math.min(m.box.width, m.box.height) / 2);
+    // A word is a larger target than a point: half its smaller side (in screen pixels) is still on it (§5.4).
+    const scale = record.source.width / record.image.width;
+    const tolerancePx = Math.max(t.options.tolerancePx, (Math.min(m.box.width, m.box.height) / 2) * scale);
     const { source } = t.frames.toSource(call.session, m.centre, record.id);
     const b = (args.button ?? 'left') as PointerButton;
     const count = args.count ?? 1;
-    const o = await t.pointer.moveTo({ to: source, purpose: 'user', tolerancePx }, call.signal);
+    let o: MoveOutcome;
+    try {
+      o = await t.pointer.moveTo({ to: source, purpose: 'user', tolerancePx, press: true }, call.signal);
+    } catch (e) {
+      throw convergenceError(e, t, record, null);
+    }
     await afterInput(true, () => t.pointer.click(b, count, call.signal));
     const verb = count === 1 ? 'clicked' : count === 2 ? 'double-clicked' : 'triple-clicked';
     const conf = o.uncertaintyPx ? `${o.confidence}, ±${o.uncertaintyPx} px` : o.confidence;

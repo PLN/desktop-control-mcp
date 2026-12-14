@@ -15,7 +15,6 @@ import type { InputGateImpl } from './input-gate.js';
 /** How often the idle clock is read (§6.6). */
 export const KEEP_AWAKE_POLL_MS = 5000;
 /** The relative there-and-back amplitude, in counts: too small to carry the cursor anywhere (§5.6). */
-const RELATIVE_JIGGLE = 4;
 
 export interface KeepAwakeHost {
   readonly target: string;
@@ -268,9 +267,7 @@ export class KeepAwakeImpl implements KeepAwake {
     const mode = h.pointerMode();
     if (mode && !mode.native.includes('absolute')) {
       // A relative device: zero net travel, too small to carry the cursor anywhere (§5.6).
-      await h.pointer.nudge({ by: { dx: RELATIVE_JIGGLE, dy: 0 }, unit: 'counts', strictRelative: false, purpose: 'automated' }, signal);
-      await h.pointer.nudge({ by: { dx: -RELATIVE_JIGGLE, dy: 0 }, unit: 'counts', strictRelative: false, purpose: 'automated' }, signal);
-      return `relative there-and-back of ${RELATIVE_JIGGLE} counts`;
+      return h.pointer.jiggle(signal);
     }
     const rect = this.displayRect();
     const to = quadrantPoint(rect, opts.quadrant, this.toggle);

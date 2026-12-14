@@ -2,6 +2,7 @@
 import type { Session, TargetHandle, ToolCall, ToolDefinition, ToolPack, ToolResult } from '../../api/frontend.js';
 import type { PointerButton } from '../../api/facets.js';
 import type { Point } from '../../api/geometry.js';
+import type { ErrorBody } from '../../api/errors.js';
 import type { FrameRecord, MoveOutcome, Shot, TargetStatus } from '../../api/services.js';
 import { sleep } from '../../core/clock.js';
 import { err, isControlError, override, toControlError } from '../../core/errors.js';
@@ -26,12 +27,34 @@ function describeOutcome(o: MoveOutcome): string {
 
 function outcomeJson(t: TargetHandle, o: MoveOutcome, rec: FrameRecord | null): Record<string, unknown> {
   const pos = imagePos(t, rec, o.position);
+  const est = o.estimatedEnd ? imagePos(t, rec, o.estimatedEnd.position) : null;
   return {
     path: o.path, confidence: o.confidence,
     position: pos, frameId: pos && rec ? rec.id : null,
     ...(o.uncertaintyPx !== undefined ? { uncertaintyPx: o.uncertaintyPx } : {}),
+    ...(o.evidence ? { evidence: o.evidence } : {}),
+    ...(o.iterations !== undefined ? { iterations: o.iterations } : {}),
+    ...(o.recovered ? { recovered: true } : {}),
+    ...(o.estimatedEnd ? { estimatedEnd: { position: est, uncertaintyPx: o.estimatedEnd.uncertaintyPx } } : {}),
     notes: o.notes,
   };
+}
+
+/**
+ * A click refused after a translated move (D14) speaks in image pixels of the frame the caller used,
+ * and for an uncertain hotspot offers the same click with a tolerance that covers it.
+ */
+export function convergenceError(e: unknown, t: TargetHandle, rec: FrameRecord | null, retry: { tool: string; args: Record<string, unknown> } | null): unknown {
+  if (!isControlError(e) || e.body.code !== 'POINTER_NOT_CONVERGED') return e;
+  const d = e.body.details ?? {};
+  const src = d.position as Point | undefined;
+  const pos = src ? imagePos(t, rec, src) : null;
+  const details: Record<string, unknown> = { ...d, position: pos, frameId: pos && rec ? rec.id : null };
+  const set: Partial<ErrorBody> = { details };
+  if (e.body.cause === 'hotspot_uncertain' && retry && typeof d.uncertaintyPx === 'number') {
+    set.next = [{ tool: retry.tool, args: { ...retry.args, target: t.name, tolerancePx: Math.ceil(d.uncertaintyPx) }, why: 'accept the stated uncertainty of the cursor\'s hotspot' }];
+  }
+  return override(e, set);
 }
 
 function pair(args: { x?: number; y?: number }, xs: string, ys: string): Point | null {
@@ -323,12 +346,12 @@ const clickArgs = f.object({
   button,
   count: f.optional(f.int({ min: 1, max: 3, description: '2 for a double click' })),
   action: f.optional(f.literal('click', 'down', 'up')),
-  tolerancePx: f.optional(f.number({ min: 0, max: 200 })),
+  tolerancePx: f.optional(f.number({ min: 0, max: 200, description: 'Relative pointers: the position uncertainty, in screen pixels, a click accepts (default: the target\'s, 4)' })),
   observe,
 });
 const desktopMouseClick: ToolDefinition<Infer<typeof clickArgs>> = {
   name: 'desktop_mouse_click',
-  description: `Click at x, y (or where the pointer is). action down and up hold and release a button. ${COORDS} ${OBSERVE_HINT}`,
+  description: `Click at x, y (or where the pointer is). action down and up hold and release a button. On a relative pointer the position is verified first, and the click is refused when it is less certain than tolerancePx (default 4). ${COORDS} ${OBSERVE_HINT}`,
   input: clickArgs, scope: 'target', needs: ['pointer'], gates: ['input'], stateless: false, readOnly: false,
   sendsInput: () => true,
   async run(args, call) {
@@ -343,7 +366,14 @@ const desktopMouseClick: ToolDefinition<Infer<typeof clickArgs>> = {
     if (at) {
       const m = t.frames.toSource(call.session, at, args.frameId);
       record = m.record;
-      o = await t.pointer.moveTo({ to: m.source, purpose: 'user', ...(args.tolerancePx !== undefined ? { tolerancePx: args.tolerancePx } : {}) }, call.signal);
+      // A press follows (click, down): a translated move is verified and must be within tolerance (D14).
+      const press = action !== 'up';
+      try {
+        o = await t.pointer.moveTo({ to: m.source, purpose: 'user', press, ...(args.tolerancePx !== undefined ? { tolerancePx: args.tolerancePx } : {}) }, call.signal);
+      } catch (e) {
+        const retry = { x: at.x, y: at.y, frameId: record.id, ...(args.button ? { button: args.button } : {}), ...(args.count ? { count: args.count } : {}), ...(args.action ? { action: args.action } : {}) };
+        throw convergenceError(e, t, record, { tool: 'desktop_mouse_click', args: retry });
+      }
     }
     await afterInput(o !== null, () => action === 'click'
       ? t.pointer.click(b, count, call.signal)

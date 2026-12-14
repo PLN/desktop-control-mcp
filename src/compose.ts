@@ -18,6 +18,7 @@ import { loadRegistry, type Registry } from './core/registry.js';
 import { loadSecret, SecretValue } from './core/secrets.js';
 import { TargetRuntimeImpl } from './core/target-runtime.js';
 import { ToolRouterImpl } from './core/tool-router.js';
+import { calibrationPack } from './frontends/packs/calibration.js';
 import { clipboardPack } from './frontends/packs/clipboard.js';
 import { corePack } from './frontends/packs/core.js';
 import { guidesPack } from './frontends/packs/guides.js';
@@ -35,7 +36,7 @@ export const DEFAULT_MAX_FRAMEBUFFER_PIXELS = 33_177_600;
 
 export const builtinBackends: readonly BackendPlugin<any>[] = [vncBackend, proxmoxBackend];
 export const builtinTransports: readonly AccessTransport<any>[] = [mcpHttp, mcpStdio];
-export const builtinPacks: readonly ToolPack[] = [corePack, visionPack, keepAwakePack, clipboardPack, powerPack, mediaPack, guidesPack];
+export const builtinPacks: readonly ToolPack[] = [corePack, visionPack, keepAwakePack, clipboardPack, powerPack, mediaPack, calibrationPack, guidesPack];
 
 export interface Core {
   readonly log: Logger;

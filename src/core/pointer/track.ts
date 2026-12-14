@@ -1,19 +1,92 @@
-// The pointer track: where the adapter believes the hotspot is, and how sure it is (§5.1).
+// The pointer track: where the adapter believes the hotspot is, and how sure it is (§5.1), with the
+// per-profile gains of a relative device (§5.4).
 import type { Point } from '../../api/geometry.js';
 import type { AxisGain, Confidence, PointerTrack } from '../../api/services.js';
 
-const unmeasured = (): AxisGain => ({ x: 1, y: 1, samples: 0, spread: 0 });
+/** Gains are bounded to this range, in pixels per count (§5.4). */
+export const GAIN_MIN = 0.1;
+export const GAIN_MAX = 20;
+/** Later samples update an exponential average with this weight. */
+export const GAIN_EWMA = 0.5;
+/** A gain counts as proven with this many samples (translated drags, blended legs). */
+export const GAIN_PROVEN = 3;
+
+export type GainProfile = 'cruise' | 'fine';
+type Axis = 'x' | 'y';
+
+/** known: the value was measured once; a reset keeps it as the estimate while the count starts again. */
+interface AxisBook { value: number; samples: number; known: boolean; history: number[] }
+interface ProfileBook { x: AxisBook; y: AxisBook }
+
+const fresh = (): ProfileBook => ({ x: { value: 1, samples: 0, known: false, history: [] }, y: { value: 1, samples: 0, known: false, history: [] } });
+
+/**
+ * Per profile and axis: the gain and its sample count. A profile's `samples` is the smaller of its two
+ * axes, so a gain counts as measured only when both axes are.
+ */
+export class GainBook {
+  private readonly p: Record<GainProfile, ProfileBook> = { cruise: fresh(), fine: fresh() };
+
+  /**
+   * One sample. The first replaces the unmeasured starting value outright; later ones update an
+   * exponential average. Out-of-range samples, and (with three samples or more) samples more than a
+   * factor two off the current value, are discarded: the leg was disturbed, not the gain changed.
+   */
+  sample(profile: GainProfile, axis: Axis, value: number): boolean {
+    if (!Number.isFinite(value) || value < GAIN_MIN || value > GAIN_MAX) return false;
+    const b = this.p[profile][axis];
+    if (b.samples >= GAIN_PROVEN && (value > 2 * b.value || value < b.value / 2)) return false;
+    b.value = b.samples === 0 ? value : GAIN_EWMA * value + (1 - GAIN_EWMA) * b.value;
+    b.samples++;
+    b.known = true;
+    b.history.push(value);
+    if (b.history.length > 3) b.history.shift();
+    return true;
+  }
+
+  get(profile: GainProfile): AxisGain {
+    const b = this.p[profile];
+    return { x: b.x.value, y: b.y.value, samples: Math.min(b.x.samples, b.y.samples), spread: Math.max(spread(b.x.history), spread(b.y.history)) };
+  }
+
+  /** The axis' own value when it was ever measured (a reset sample count included), else null. */
+  measured(profile: GainProfile, axis: Axis): number | null {
+    const b = this.p[profile][axis];
+    return b.known ? b.value : null;
+  }
+
+  /** A blended leg missed: the next long move measures the cruise gain again. */
+  resetSamples(profile: GainProfile): void {
+    this.p[profile].x.samples = 0;
+    this.p[profile].y.samples = 0;
+  }
+
+  /** A resize, reconnect or mode change: gains are kept, their count clamped to 1 (§5.4). */
+  clampSamples(): void {
+    for (const k of ['cruise', 'fine'] as const) {
+      for (const a of ['x', 'y'] as const) this.p[k][a].samples = Math.min(this.p[k][a].samples, 1);
+    }
+  }
+}
+
+/** The largest relative difference among the last three samples. */
+function spread(h: readonly number[]): number {
+  if (h.length < 2) return 0;
+  const max = Math.max(...h);
+  const min = Math.min(...h);
+  return max > 0 ? (max - min) / max : 0;
+}
 
 export class PointerTrackState {
-  private t: PointerTrack = {
-    pos: null, confidence: 'unknown', uncertaintyPx: null, at: 0, generation: 0, epoch: 0,
-    gain: { cruise: unmeasured(), fine: unmeasured() }, absMap: null,
+  readonly gains = new GainBook();
+  private t: Omit<PointerTrack, 'gain'> = {
+    pos: null, confidence: 'unknown', uncertaintyPx: null, at: 0, generation: 0, epoch: 0, absMap: null,
   };
   /** The last position this server commanded, with the reported-position sequence at that moment. */
   private command: { pos: Point; generation: number; epoch: number; reportedSeq: number } | null = null;
 
   get(): PointerTrack {
-    return { ...this.t, pos: this.t.pos ? { ...this.t.pos } : null, gain: { cruise: { ...this.t.gain.cruise }, fine: { ...this.t.gain.fine } } };
+    return { ...this.t, pos: this.t.pos ? { ...this.t.pos } : null, gain: { cruise: this.gains.get('cruise'), fine: this.gains.get('fine') } };
   }
 
   commanded(pos: Point, at: number, generation: number, epoch: number, reportedSeq: number): void {
@@ -33,8 +106,8 @@ export class PointerTrackState {
 
   /** A reconnect or a resize: the position becomes unknown. Gains are kept with their count reset to 1. */
   invalidate(): void {
-    const keep = (g: AxisGain): AxisGain => ({ ...g, samples: Math.min(g.samples, 1) });
-    this.t = { ...this.t, pos: null, confidence: 'unknown', uncertaintyPx: null, gain: { cruise: keep(this.t.gain.cruise), fine: keep(this.t.gain.fine) }, absMap: null };
+    this.gains.clampSamples();
+    this.t = { ...this.t, pos: null, confidence: 'unknown', uncertaintyPx: null, absMap: null };
     this.command = null;
   }
 }

@@ -347,7 +347,7 @@ test('media: list, mount a listed volume (read back), refuse an unlisted one, ca
 
 /* ---- pointer -------------------------------------------------------------------------------- */
 
-test('relative mode: buttons and wheel at exactly (0x7FFF, 0x7FFF), moves as 0x7FFF + delta, moveTo refused until the guest switches', async () => {
+test('relative mode: buttons and wheel at exactly (0x7FFF, 0x7FFF), moves as 0x7FFF + delta; absolute moves once the guest switches', async () => {
   const h = await startPve({ pointer: 'relative' });
   try {
     ok(await h.call('desktop_screenshot', {}));
@@ -363,10 +363,7 @@ test('relative mode: buttons and wheel at exactly (0x7FFF, 0x7FFF), moves as 0x7
     ]);
     assert.deepEqual(p.slice(6), [{ mask: 0, x: 0x7fff + 127, y: 0x7fff - 10 }, { mask: 0, x: 0x7fff + 73, y: 0x7fff }]);
 
-    const e = errorOf(await h.call('desktop_mouse_move', { x: 10, y: 10 }));
-    assert.deepEqual([e.code, e.cause, e.input], ['POINTER_ABSOLUTE_UNAVAILABLE', 'translation_unavailable', 'not_sent']);
-    assert.match(String(e.situation), /USB tablet/);
-
+    // moveTo in relative mode is translated (Phase 2b): pointer-relative.test.ts drives it end to end.
     await h.rfb.setPointerMode('absolute');
     let moved: ToolResult | null = null;
     for (let i = 0; i < 50; i++) {

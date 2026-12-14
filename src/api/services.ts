@@ -127,6 +127,11 @@ export interface MoveRequest {
   verify?: 'auto' | 'always' | 'never';
   /** Overrides TargetConfig.pointer.tolerancePx for this move. */
   tolerancePx?: number;
+  /**
+   * A button press follows at the destination. A translated move is then verified under 'auto', and
+   * refused with POINTER_NOT_CONVERGED when its total uncertainty exceeds the tolerance (§5.4, D14).
+   */
+  press?: boolean;
 }
 export interface NudgeRequest {
   by: Delta;
@@ -151,6 +156,10 @@ export interface MoveOutcome {
   iterations?: number;
   /** The cursor had to be found again before the move (§5.5). */
   recovered?: boolean;
+  /** What verified the position of a translated move: a jog with both ends seen, its far end only, or a reported position (§5.3). */
+  evidence?: 'paired' | 'arrival' | 'reported';
+  /** A translated drag: where dead reckoning put the drop, beside the position a jog fix measured afterwards (§5.9). */
+  estimatedEnd?: { position: Point; uncertaintyPx: number };
   notes: string[];
 }
 /** spread: the largest relative difference among the last three samples. */
@@ -194,6 +203,11 @@ export interface PointerAdapter {
   drag(from: Point, to: Point, button: PointerButton, signal: AbortSignal): Promise<MoveOutcome>;
   /** Phase 2b. Finds the cursor without leaving it somewhere else. Takes the TargetLock. */
   locate(signal: AbortSignal): Promise<MoveOutcome>;
+  /**
+   * An automated move with zero net travel (keep-awake, §5.6): there and back by a few counts on a
+   * relative pointer. Absolute pointers are not served by this; they move to points in the margin.
+   */
+  jiggle(signal: AbortSignal): Promise<string>;
   /** Gain estimation (relative, Phase 2b) or the affine map (calibratable absolute, Phase 3). Takes the TargetLock. */
   calibrate(signal: AbortSignal): Promise<CalibrationReport>;
   track(): PointerTrack;

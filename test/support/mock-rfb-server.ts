@@ -132,6 +132,8 @@ class Conn {
 
 export class MockRfbServer {
   readonly messages: ClientMessage[] = [];
+  /** Called with every client message as it is recorded (a test's model of the machine reacts here). */
+  onMessage: ((m: ClientMessage) => void) | null = null;
   /** Authentication attempts and their outcome. */
   readonly auth: { ok: boolean; type?: 'plain'; username?: string }[] = [];
   width: number;
@@ -337,6 +339,7 @@ export class MockRfbServer {
 
   private record(m: ClientMessage): void {
     this.messages.push(m);
+    this.onMessage?.(m);
     const w = this.waiters;
     this.waiters = [];
     for (const r of w) r();
