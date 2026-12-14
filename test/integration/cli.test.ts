@@ -34,6 +34,22 @@ test('check --probe: the target table and a passive probe that logs in nowhere',
   } finally { await mock.close(); }
 });
 
+test('check --probe: a reachable target that cannot be used is a failure, not ready', async () => {
+  const mock = await MockRfbServer.start({ width: 64, height: 48, security: 'rfb33' });
+  try {
+    const r = await run(['check', '--probe'], { DCM_TARGETS: registry(mock.port) });
+    assert.equal(r.code, 1, r.stdout + r.stderr);
+    assert.doesNotMatch(r.stdout, /^lab: ready/m);
+  } finally { await mock.close(); }
+});
+
+test('a bad ceiling in the environment is a configuration error: one line, exit code 1', async () => {
+  const r = await run(['tools'], { DCM_TARGETS: registry(5900), DCM_STDIO_ARM: 'bogus' });
+  assert.equal(r.code, 1);
+  assert.equal(r.stderr.trim().split('\n').length, 1, r.stderr);
+  assert.doesNotMatch(r.stderr, /\n\s+at /);
+});
+
 test('a configuration error is one line on stderr and exit code 1', async () => {
   const r = await run(['check'], { DCM_TARGETS: '{"targets":{"lab":{"backend":"vnc","vnc":{"host":"h","tls":{"mode":"plain"},"password":"x"}}}}' });
   assert.equal(r.code, 1);

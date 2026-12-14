@@ -39,7 +39,6 @@ test('ZRLE: every tile sub-encoding, through one zlib stream', async () => {
     for (const [i, k] of cases.entries()) {
       m.zrleSub = k.sub;
       m.paint({ x: 0, y: 0, width: W, height: H }, k.paint);
-      await sleep(30);       // let the answer to the previous refresh land first (see the settle rule, §8.1.5)
       const f = await c.capture({ maxAgeMs: 0 });
       assert.ok(sameAsMock(f.data, m), `ZRLE case ${i} (${k.sub}) decodes to the painted pixels`);
     }

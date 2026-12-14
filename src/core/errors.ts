@@ -41,6 +41,24 @@ export function withDefaults(e: ControlError, add: Partial<ErrorBody>): ControlE
   return new ControlError(body);
 }
 
+/** A copy of the error with these fields replaced (details are merged). */
+export function override(e: ControlError, set: Partial<ErrorBody>): ControlError {
+  const body: ErrorBody = { ...e.body };
+  for (const [k, v] of Object.entries(set) as [keyof ErrorBody, unknown][]) {
+    if (v === undefined) continue;
+    if (k === 'details') body.details = { ...e.body.details, ...(v as Record<string, unknown>) };
+    else (body as unknown as Record<string, unknown>)[k] = v;
+  }
+  return new ControlError(body);
+}
+
+/** The error for an aborted signal: its reason when that is a ControlError, else TIMEOUT/deadline. */
+export function abortedError(signal: AbortSignal, situation: string, opts: ErrOpts = {}): ControlError {
+  const reason: unknown = signal.reason;
+  if (reason instanceof ControlError) return override(reason, { ...(opts.input !== undefined ? { input: opts.input } : {}), ...(opts.target !== undefined && reason.body.target === undefined ? { target: opts.target } : {}) });
+  return err('TIMEOUT', situation, { cause: 'deadline', ...opts });
+}
+
 /** Unknown failures become INTERNAL; the situation says the server failed, not the target (§12.1 rule 6). */
 export function toControlError(e: unknown, redactor?: Redactor): ControlError {
   if (e instanceof ControlError) return e;

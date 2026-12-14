@@ -1,5 +1,6 @@
 // Composition root (§3.4): the only module that names concrete plugins. Everything else receives them.
 import type { BackendPlugin } from './api/backend.js';
+import { API_VERSION } from './api/index.js';
 import type { Logger } from './api/common.js';
 import type { AccessTransport, RunningTransport, ToolPack } from './api/frontend.js';
 import { vncBackend } from './backends/vnc/index.js';
@@ -37,6 +38,19 @@ export interface CoreOptions {
   env?: NodeJS.ProcessEnv;
   /** Override the log sink (tests). */
   write?: (line: string) => void;
+  /** Plugins in place of the built-in ones (tests, other builds). Each must speak API_VERSION. */
+  backends?: readonly BackendPlugin<any>[];
+  transports?: readonly AccessTransport<any>[];
+  packs?: readonly ToolPack[];
+}
+
+/** A plugin written against another contract version is refused at startup, with one line. */
+function checkApiVersion(kind: string, plugins: readonly { id: string; apiVersion: number }[]): void {
+  for (const p of plugins) {
+    if (p.apiVersion !== API_VERSION) {
+      throw new ConfigError(`${kind} plugin "${p.id}" implements plugin API version ${p.apiVersion}; this server speaks version ${API_VERSION}`);
+    }
+  }
 }
 
 function positiveInt(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
@@ -46,14 +60,14 @@ function positiveInt(env: NodeJS.ProcessEnv, name: string, fallback: number): nu
   return Number(raw);
 }
 
-function selectPacks(env: NodeJS.ProcessEnv): readonly ToolPack[] {
+function selectPacks(env: NodeJS.ProcessEnv, available: readonly ToolPack[]): readonly ToolPack[] {
   const raw = env.DCM_PACKS;
-  if (!raw) return builtinPacks;
+  if (!raw) return available;
   const wanted = raw.split(',').map((s) => s.trim()).filter(Boolean);
   const out: ToolPack[] = [];
   for (const id of wanted) {
-    const p = builtinPacks.find((x) => x.id === id);
-    if (!p) throw new ConfigError(`DCM_PACKS: unknown pack "${id}" (available: ${builtinPacks.map((x) => x.id).join(', ')})`);
+    const p = available.find((x) => x.id === id);
+    if (!p) throw new ConfigError(`DCM_PACKS: unknown pack "${id}" (available: ${available.map((x) => x.id).join(', ')})`);
     out.push(p);
   }
   if (!out.some((p) => p.id === 'core')) throw new ConfigError('DCM_PACKS: the core pack is required');
@@ -72,8 +86,11 @@ export function buildCore(opts: CoreOptions = {}): Core {
   });
   const maxPixels = positiveInt(env, 'DCM_MAX_FRAMEBUFFER_PIXELS', DEFAULT_MAX_FRAMEBUFFER_PIXELS);
   const toolTimeout = positiveInt(env, 'DCM_TOOL_TIMEOUT_MS', 60_000);
-  const packs = selectPacks(env);
-  const registry = loadRegistry({ env, backends: builtinBackends, redactor });
+  const backends = opts.backends ?? builtinBackends;
+  checkApiVersion('backend', backends);
+  checkApiVersion('pack', opts.packs ?? builtinPacks);
+  const packs = selectPacks(env, opts.packs ?? builtinPacks);
+  const registry = loadRegistry({ env, backends, redactor });
   for (const w of registry.warnings) log.warn(w);
 
   const runtimes = new Map<string, TargetRuntimeImpl>();
@@ -96,6 +113,10 @@ export function buildCore(opts: CoreOptions = {}): Core {
   return {
     log, redactor, registry, runtimes, router,
     async shutdown() {
+      // Order (§4.1): admit nothing new and abort what is in flight; close sessions, whose releases
+      // queue behind their running calls; then each target lets its running input call finish its
+      // own key-ups, releases what is still held and disconnects, within one 2 s budget.
+      router.beginShutdown();
       router.closeAll();
       await Promise.all([...runtimes.values()].map((rt) => rt.shutdown().catch((e) => log.warn('shutdown failed', { target: rt.name, error: e }))));
     },
@@ -115,8 +136,10 @@ export async function createServer(opts: CoreOptions = {}): Promise<RunningServe
   const env = opts.env ?? process.env;
   const core = buildCore(opts);
   const warn = (m: string) => core.log.warn(m);
+  const transports = opts.transports ?? builtinTransports;
+  checkApiVersion('transport', transports);
   const enabled: { t: AccessTransport<any>; config: unknown }[] = [];
-  for (const t of builtinTransports) {
+  for (const t of transports) {
     const config = t.parseConfig(env, {
       secret: () => { throw new ConfigError(`${t.id}: secrets are not supported by this transport`); },
       warn,

@@ -17,7 +17,7 @@ function table(rows: readonly (readonly string[])[]): string[] {
   return rows.map((r) => r.map((c, i) => (i === r.length - 1 ? c : c.padEnd(widths[i]!))).join('  ').trimEnd());
 }
 
-/** Returns the exit code: 0, or 1 when a probe found a target unreachable. */
+/** Returns the exit code: 0, or 1 when a probe found a target unreachable or unusable. */
 export async function runCheck(input: CheckInput): Promise<number> {
   const { registry, runtimes, out } = input;
   const rows: string[][] = [['TARGET', 'BACKEND', 'ENDPOINT', 'TRANSPORT', 'ARMED', 'CAPABILITIES']];
@@ -49,7 +49,8 @@ export async function runCheck(input: CheckInput): Promise<number> {
   for (const r of results) {
     if ('e' in r) { failed++; out(`${r.name}: probe failed: ${r.e?.message}`); continue; }
     const { p } = r;
-    if (!p.reachable) {
+    if (!p.reachable || p.error) {
+      // Reachable with an error (not RFB, RFB older than 3.8) is not usable either.
       failed++;
       out(p.error ? formatError(p.error) : `${r.name}: unreachable`);
       continue;

@@ -51,6 +51,7 @@ test('desktop_key: holdMs over 5000 is refused before anything is sent; down ref
   await withHarness({}, async (h) => {
     const e = errorOf(await h.call('desktop_key', { key: 'a', holdMs: 6000 }));
     assert.equal(e.code, 'INVALID_ARGUMENT');
+    assert.equal(e.input, 'not_sent');
     const e2 = errorOf(await h.call('desktop_key', { key: 'Ctrl+a', action: 'down' }));
     assert.equal(e2.code, 'INVALID_ARGUMENT');
     assert.equal(e2.cause, 'combo_not_allowed');
@@ -176,7 +177,12 @@ test('gates: an input tool on an unarmed target is DISARMED/target_flag; a narro
     assert.ok(names.includes('desktop_screenshot'));
     assert.ok(!names.includes('desktop_key'));
     const e2 = errorOf(await h.call('desktop_key', { key: 'a' }, lookOnly));
-    assert.equal(e2.code, 'INVALID_ARGUMENT');
+    assert.equal(e2.code, 'DISARMED', 'a known tool hidden by the ceiling is refused as such, not as unknown');
+    assert.equal(e2.cause, 'session_ceiling');
+    assert.equal(e2.input, 'not_sent');
+    const e3 = errorOf(await h.call('desktop_no_such_tool', {}, lookOnly));
+    assert.equal(e3.code, 'INVALID_ARGUMENT');
+    assert.equal(e3.cause, 'unknown_tool');
     assert.equal(h.mock.keys().length, 0);
   });
 });

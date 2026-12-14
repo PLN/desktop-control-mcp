@@ -2,7 +2,7 @@
 import type { Clock, Logger } from '../api/common.js';
 import type { Session } from '../api/frontend.js';
 import type { HeldInput, TargetLock } from '../api/services.js';
-import { err } from './errors.js';
+import { abortedError, err } from './errors.js';
 import { busyLocked } from './target-lock.js';
 
 export type { HeldInput };
@@ -22,10 +22,20 @@ export interface InputGate {
    * A session transition, queued in the same FIFO as calls: it runs when nothing is in flight and
    * the drain time has passed. With input held it either releases it first or fails with INPUT_HELD.
    */
-  transition<T>(name: string, fn: () => Promise<T>, opts: { maxWaitMs: number; held: 'release' | 'refuse' }): Promise<T>;
+  transition<T>(name: string, fn: () => Promise<T>, opts: { maxWaitMs: number; held: 'release' | 'refuse' | 'keep'; signal?: AbortSignal }): Promise<T>;
   /** Timestamps of this server's own last keyboard and pointer input, for status and keep-awake. */
   lastInput(): { keyboard: number | null; pointer: number | null };
 }
+
+/** What a release did, per hold: sent (or moved to the reconnect cleanup record), or failed. */
+export interface ReleaseResult {
+  released: string[];
+  /** Not sent: the target is not connected, so they went to the reconnect cleanup record. */
+  recorded: string[];
+  failed: { id: string; error: string }[];
+}
+
+const NOTHING: ReleaseResult = { released: [], recorded: [], failed: [] };
 
 export interface InputGateOptions {
   target: string;
@@ -38,8 +48,11 @@ export interface InputGateOptions {
   heldMaxMs: number;
   /** The connection generation; a call that waited across a reconnect fails with SESSION_LOST. */
   generation: () => number;
-  /** Sends key-up and button-up for these holds. Must not throw for a disconnected target. */
-  release: (ids: readonly string[], signal: AbortSignal) => Promise<void>;
+  /**
+   * Sends key-up and button-up for these holds, or moves them to the reconnect cleanup record when
+   * the target is not connected. Reports each hold; a failed one stays held. Must not throw.
+   */
+  release: (ids: readonly string[], signal: AbortSignal) => Promise<ReleaseResult>;
   /** How often abandoned holds are looked for. Default 1000. */
   sweepIntervalMs?: number;
 }
@@ -67,6 +80,8 @@ export class InputGateImpl implements InputGate {
     this.touch(session.id);
     await this.enter(`${tool} (session ${session.id})`, this.o.queueWaitMs, signal);
     try {
+      // The call may have been cancelled, or its session closed, in the moment it reached the head.
+      if (signal.aborted) throw abortedError(signal, 'the call was cancelled while it waited for its turn', { target: this.o.target, input: 'not_sent' });
       const holder = this.o.lock.holder();
       if (holder) throw busyLocked(this.o.target, holder.name, this.o.clock.now() - holder.since);
       if (this.o.generation() !== generation) {
@@ -81,12 +96,13 @@ export class InputGateImpl implements InputGate {
     }
   }
 
-  async transition<T>(name: string, fn: () => Promise<T>, opts: { maxWaitMs: number; held: 'release' | 'refuse' }): Promise<T> {
-    await this.enter(`transition ${name}`, opts.maxWaitMs, undefined);
+  /** held 'keep': fn decides what to do with held input. */
+  async transition<T>(name: string, fn: () => Promise<T>, opts: { maxWaitMs: number; held: 'release' | 'refuse' | 'keep'; signal?: AbortSignal }): Promise<T> {
+    await this.enter(`transition ${name}`, opts.maxWaitMs, opts.signal);
     try {
       const drain = this.drainRemainingMs();
       if (drain > 0) await this.o.clock.sleep(drain);
-      if (this.holds.size > 0) {
+      if (this.holds.size > 0 && opts.held !== 'keep') {
         if (opts.held === 'refuse') {
           throw err('INPUT_HELD', `input is held on the target (${[...this.holds.keys()].join(', ')}); release it first`, {
             target: this.o.target,
@@ -102,36 +118,49 @@ export class InputGateImpl implements InputGate {
     }
   }
 
-  /** Releases the holds that match, as a queued operation (session close, abandonment, release-all). */
-  async releaseWhere(pred: (h: HeldInput) => boolean, reason: string, maxWaitMs = 30_000): Promise<string[]> {
-    if (![...this.holds.values()].some(pred)) return [];
+  /**
+   * Releases the holds that match, as a queued operation (session close, abandonment, shutdown).
+   * queueAlways: take a turn even when nothing matches yet, so a call still in flight that is about
+   * to create a hold finishes first (session close).
+   */
+  async releaseWhere(pred: (h: HeldInput) => boolean, reason: string, maxWaitMs = 30_000, opts: { queueAlways?: boolean; budgetMs?: number } = {}): Promise<ReleaseResult> {
+    if (!opts.queueAlways && ![...this.holds.values()].some(pred)) return NOTHING;
     await this.enter(`release (${reason})`, maxWaitMs, undefined);
     try {
       const ids = [...this.holds.values()].filter(pred).map((h) => h.id);
-      await this.releaseLocked(ids, reason);
-      return ids;
+      return await this.releaseLocked(ids, reason, opts.budgetMs);
     } finally {
       this.leave();
     }
   }
 
   /** Releases inside a slot the caller already holds (desktop_release_all runs inside run()). */
-  async releaseNow(pred: (h: HeldInput) => boolean, reason: string): Promise<string[]> {
+  async releaseNow(pred: (h: HeldInput) => boolean, reason: string, budgetMs?: number): Promise<ReleaseResult> {
     const ids = [...this.holds.values()].filter(pred).map((h) => h.id);
-    if (ids.length) await this.releaseLocked(ids, reason);
-    return ids;
+    return this.releaseLocked(ids, reason, budgetMs);
   }
 
-  private async releaseLocked(ids: string[], reason: string): Promise<void> {
-    if (ids.length === 0) return;
+  /** A hold is gone without a release of ours (the next pointer event already cleared its button). */
+  dropHold(id: string): void {
+    if (this.holds.delete(id)) this.updateSweeper();
+  }
+
+  private async releaseLocked(ids: string[], reason: string, budgetMs = 2000): Promise<ReleaseResult> {
+    if (ids.length === 0) return NOTHING;
     const owners = ids.map((id) => ({ id, session: this.holds.get(id)?.session }));
+    let result: ReleaseResult;
     try {
-      await this.o.release(ids, AbortSignal.timeout(2000));
-    } finally {
-      for (const id of ids) this.holds.delete(id);
-      this.updateSweeper();
+      result = await this.o.release(ids, AbortSignal.timeout(Math.max(1, budgetMs)));
+    } catch (e) {
+      result = { released: [], recorded: [], failed: ids.map((id) => ({ id, error: e instanceof Error ? e.message : String(e) })) };
     }
-    this.o.log.info('released held input', { target: this.o.target, reason, held: owners });
+    // Only a hold whose release was sent (or recorded for reconnect cleanup) stops being held.
+    for (const id of [...result.released, ...result.recorded]) this.holds.delete(id);
+    this.updateSweeper();
+    if (result.released.length) this.o.log.info('released held input', { target: this.o.target, reason, held: owners.filter((o) => result.released.includes(o.id)) });
+    if (result.recorded.length) this.o.log.info('held input moved to the reconnect cleanup record', { target: this.o.target, reason, held: owners.filter((o) => result.recorded.includes(o.id)) });
+    if (result.failed.length) this.o.log.warn('could not release held input; it stays held', { target: this.o.target, reason, failed: result.failed });
+    return result;
   }
 
   noteHeld(id: string, session: Session, held: boolean): void {
@@ -187,9 +216,14 @@ export class InputGateImpl implements InputGate {
     const now = this.o.clock.now();
     const abandoned = (h: HeldInput) => now - h.ownerSeenAt >= this.o.heldMaxMs;
     if (![...this.holds.values()].some(abandoned)) return;
-    await this.releaseWhere(abandoned, 'abandoned: the owner made no call within heldInputMaxMs').catch((e: unknown) => {
+    try {
+      const r = await this.releaseWhere(abandoned, 'abandoned: the owner made no call within heldInputMaxMs');
+      // A release that failed is tried again after another heldInputMaxMs, not on every sweep.
+      const later = this.o.clock.now();
+      for (const f of r.failed) { const h = this.holds.get(f.id); if (h) h.ownerSeenAt = later; }
+    } catch (e) {
       this.o.log.warn('could not release abandoned input', { target: this.o.target, error: e });
-    });
+    }
   }
 
   close(): void {
@@ -211,6 +245,7 @@ export class InputGateImpl implements InputGate {
 
   private enter(name: string, maxWaitMs: number, signal: AbortSignal | undefined): Promise<void> {
     if (this.closed) return Promise.reject(err('SESSION_LOST', 'the server is shutting down', { target: this.o.target, input: 'not_sent' }));
+    if (signal?.aborted) return Promise.reject(abortedError(signal, 'the call was cancelled before it took its turn', { target: this.o.target, input: 'not_sent' }));
     if (this.running === null && this.queue.length === 0) {
       this.running = name;
       return Promise.resolve();
@@ -235,7 +270,7 @@ export class InputGateImpl implements InputGate {
           details: { ahead: this.running ?? ahead, waitedMs: Math.round(this.o.clock.now() - started) },
         }));
       }, maxWaitMs);
-      const onAbort = () => waiter.reject(err('TIMEOUT', 'the call was cancelled while it waited for its turn', { target: this.o.target, cause: 'deadline', input: 'not_sent' }));
+      const onAbort = () => waiter.reject(abortedError(signal!, 'the call was cancelled while it waited for its turn', { target: this.o.target, input: 'not_sent' }));
       signal?.addEventListener('abort', onAbort, { once: true });
       this.queue.push(waiter);
     });

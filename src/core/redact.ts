@@ -92,3 +92,28 @@ export function stripUrlCredentials(text: string): string {
     return changed ? u.toString() : match;
   });
 }
+
+/**
+ * Scrubs every string and every object key of a value before it is serialised. Scrubbing JSON text
+ * afterwards misses secrets that contain a backslash or a quote (JSON escapes them first) and can
+ * break the document when a secret ends in a backslash.
+ */
+export function scrubValue<T>(value: T, redactor: Redactor): T {
+  const seen = new WeakSet<object>();
+  const walk = (v: unknown): unknown => {
+    if (typeof v === 'string') return redactor.scrub(v);
+    if (v === null || typeof v !== 'object') return v;
+    if (v instanceof Uint8Array) return v;
+    if (seen.has(v)) return '[circular]';
+    seen.add(v);
+    if (v instanceof Error) {
+      const body = (v as { body?: unknown }).body;
+      return { name: v.name, message: redactor.scrub(v.message), ...(body !== undefined ? { body: walk(body) } : {}) };
+    }
+    if (Array.isArray(v)) return v.map(walk);
+    const out: Record<string, unknown> = {};
+    for (const [k, x] of Object.entries(v)) out[redactor.scrub(k)] = walk(x);
+    return out;
+  };
+  return walk(value) as T;
+}

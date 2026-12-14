@@ -61,11 +61,14 @@ export interface RfbEvents {
 }
 
 const MAX_CUT_TEXT = 256 * 1024;
+/** A ServerCutText longer than this is a broken or hostile server, not a clipboard. */
+const MAX_CUT_TEXT_DISCARD = 16 * 1024 * 1024;
 
 interface UpdateListener {
-  begin?(): void;
+  /** An update message starts; updateOffset is the stream offset of its first byte. */
+  begin?(updateOffset: number): void;
   rect?(r: FbRect, updateOffset: number): void;
-  end?(pixels: boolean): void;
+  end?(pixels: boolean, updateOffset: number): void;
   resize?(): void;
   closed?(e: Error): void;
 }
@@ -98,6 +101,14 @@ export class RfbConnection {
   private incrementalOutstanding = false;
   private warmUntil = 0;
   private activeCaptures = 0;
+  /** Refreshed captures run one at a time; this settles when the last one queued has finished. */
+  private refreshTail: Promise<void> = Promise.resolve();
+  private activeRefreshed = 0;
+  /**
+   * Until then, an answer to a non-incremental request this connection wrote twice may still be on
+   * its way: a refreshed capture that starts before it treats the next update as ambiguous.
+   */
+  private strayUntil = 0;
   private measuredRefreshMs: number;
   private requestsWritten = 0;
 
@@ -133,13 +144,18 @@ export class RfbConnection {
   static async open(opts: RfbConnectionOptions): Promise<RfbConnection> {
     const reader = new StreamReader(opts.stream);
     const handshake = { shared: opts.shared, ...(opts.password ? { password: opts.password } : {}), ...(opts.signal ? { signal: opts.signal } : {}) };
-    const init = await rfbHandshake(reader, handshake);
-    if (init.width * init.height > opts.maxFramebufferPixels) {
-      throw tooLarge(init.width, init.height, opts.maxFramebufferPixels);
+    let conn: RfbConnection | null = null;
+    try {
+      const init = await rfbHandshake(reader, handshake);
+      checkSize(init.width, init.height, opts.maxFramebufferPixels);
+      conn = new RfbConnection(opts.stream, reader, init, opts);
+      await conn.send(setPixelFormat(RGBX_FORMAT));
+      await conn.send(setEncodings(opts.encodings));
+    } catch (e) {
+      conn?.zrle.close();
+      opts.stream.close();
+      throw e;
     }
-    const conn = new RfbConnection(opts.stream, reader, init, opts);
-    await conn.send(setPixelFormat(RGBX_FORMAT));
-    await conn.send(setEncodings(opts.encodings));
     conn.startEpoch();
     void conn.readLoop();
     void opts.stream.closed.then(({ error }) => conn.fail(error ?? new RfbError('SESSION_LOST', 'closed', 'the VNC server closed the connection')));
@@ -187,15 +203,19 @@ export class RfbConnection {
   pointerEvent(mask: number, x: number, y: number): Promise<void> { return this.send(pointerEvent(mask, x, y)); }
   clientCutText(latin1: Uint8Array): Promise<void> { return this.send(clientCutText(latin1)); }
 
+  /** A deliberate close: what was written is flushed before the stream ends. */
   close(): void {
-    this.fail(new RfbError('SESSION_LOST', 'closed_by_client', 'the connection was closed by this client'));
+    this.fail(new RfbError('SESSION_LOST', 'closed_by_client', 'the connection was closed by this client'), true);
   }
 
   /* ---- capture ---------------------------------------------------------------------------- */
 
   async capture(req: { maxAgeMs: number; region?: FbRect }, signal?: AbortSignal): Promise<RfbFrame> {
     this.ensureOpen();
-    this.activeCaptures++;
+    // Only best-effort captures warm the incremental pump: a refreshed one must not leave a
+    // speculative incremental request racing with the next strict refresh.
+    const warm = req.maxAgeMs > 0;
+    if (warm) this.activeCaptures++;
     try {
       for (let attempt = 0; ; attempt++) {
         await this.waitReady(signal);
@@ -216,9 +236,11 @@ export class RfbConnection {
         }
       }
     } finally {
-      this.activeCaptures--;
-      this.warmUntil = this.now() + this.opts.warmWindowMs;
-      this.pump();
+      if (warm) {
+        this.activeCaptures--;
+        this.warmUntil = this.now() + this.opts.warmWindowMs;
+        this.pump();
+      }
     }
   }
 
@@ -248,15 +270,26 @@ export class RfbConnection {
   private bestEffort(signal?: AbortSignal): Promise<void> {
     const startSeq = this.seq_;
     let timer: NodeJS.Timeout | null = null;
+    // The quiet time left. A metadata-only update pauses it rather than starting it over, so a stream
+    // of PointerPos updates cannot keep a best-effort capture waiting for ever.
+    let remaining = this.opts.latencyHintMs;
+    let armedAt = 0;
     return this.wait<void>(signal, null, null, (done, fail) => {
       const arm = () => {
         if (timer) clearTimeout(timer);
-        timer = setTimeout(() => { if (!this.inMessage) done(); }, this.opts.latencyHintMs);
+        armedAt = this.now();
+        timer = setTimeout(() => { timer = null; if (!this.inMessage) done(); }, Math.max(0, remaining));
+      };
+      const pause = () => {
+        if (!timer) return;
+        clearTimeout(timer);
+        timer = null;
+        remaining -= this.now() - armedAt;
       };
       if (!this.inMessage) arm();
       this.pump();
       return {
-        begin: () => { if (timer) { clearTimeout(timer); timer = null; } },
+        begin: () => pause(),
         end: () => { if (this.seq_ !== startSeq) done(); else arm(); },
         resize: () => fail(new Restart()),
         cleanup: () => { if (timer) clearTimeout(timer); },
@@ -267,32 +300,82 @@ export class RfbConnection {
   /**
    * Writes a non-incremental request for the region and returns when pixel rectangles that arrived
    * after the write cover it. No quiet-window exit; a deadline of refreshBase + measured refresh time.
+   * One refreshed capture runs at a time, and the incremental pump is idle while it does.
    */
   private async refreshed(region: FbRect | undefined, signal?: AbortSignal): Promise<void> {
+    const prev = this.refreshTail;
+    let release!: () => void;
+    const mine = new Promise<void>((r) => { release = r; });
+    this.refreshTail = prev.then(() => mine);
+    try {
+      await untilOrAbort(prev, signal);
+      this.activeRefreshed++;
+      try {
+        await this.refreshOnce(region, signal);
+      } finally {
+        this.activeRefreshed--;
+      }
+    } finally {
+      release();
+    }
+  }
+
+  private refreshOnce(region: FbRect | undefined, signal?: AbortSignal): Promise<void> {
     const r = (region && clip(region, this.fb)) ?? this.full();
-    const writtenAt = this.now();
-    await this.send(framebufferUpdateRequest(false, r.x, r.y, r.width, r.height));
-    this.requestsWritten++;
-    // Only rectangles of updates whose first byte arrived after this write count (§8.1.5). An update
-    // the server built before it read this request but that was still on the wire is not told apart;
-    // the settle time before a post-action capture is what keeps such updates out.
-    const fromOffset = this.stream.bytesReceived;
     const coverage = new Coverage(r);
     const deadline = this.opts.refreshBaseMs + this.measuredRefreshMs;
-    await this.wait<void>(signal, deadline, () =>
+    // Only rectangles of updates whose first byte arrived after the request was written count
+    // (§8.1.5). The offset is taken in the same synchronous step as the write: an answer that comes
+    // back before the write's promise settles is still counted.
+    let fromOffset = Infinity;
+    let writtenAt = 0;
+    // An incremental request (or a second answer to an earlier refresh) was outstanding when this
+    // request was written: the first update after the write may answer that one, with pixels from
+    // before the action. It is discarded, and the region is requested again, which also covers a
+    // server that answered both requests with one update.
+    let ambiguous = false;
+    let skipping: number | null = null;
+    let reRequested = false;
+    const request = () => {
+      this.requestsWritten++;
+      return this.send(framebufferUpdateRequest(false, r.x, r.y, r.width, r.height), () => {
+        if (fromOffset !== Infinity) return;
+        fromOffset = this.stream.bytesReceived;
+        writtenAt = this.now();
+        ambiguous = this.incrementalOutstanding || this.now() < this.strayUntil;
+      });
+    };
+    return this.wait<void>(signal, deadline, () =>
       new RfbError('TIMEOUT', 'frame_refresh', `the VNC server did not refresh the screen within ${Math.round(deadline)} ms`,
         { covered: Math.round(coverage.fraction() * 1000) / 1000, region: r }),
-    (done, fail) => ({
-      rect: (rect, offset) => { if (offset >= fromOffset) coverage.add(rect); },
-      end: () => {
-        if (coverage.complete()) {
-          const sample = this.now() - writtenAt;
-          this.measuredRefreshMs = 0.7 * this.measuredRefreshMs + 0.3 * sample;
-          done();
-        }
-      },
-      resize: () => fail(new Restart()),
-    }));
+    (done, fail) => {
+      request().catch(fail);
+      return {
+        begin: (offset) => { if (ambiguous && skipping === null && offset >= fromOffset) skipping = offset; },
+        rect: (rect, offset) => { if (offset >= fromOffset && offset !== skipping) coverage.add(rect); },
+        end: (_pixels, offset) => {
+          if (offset < fromOffset) {
+            // Started before the write: the answer to whatever was outstanding.
+            ambiguous = false;
+            return;
+          }
+          if (offset === skipping) {
+            skipping = null;
+            ambiguous = false;
+            reRequested = true;
+            request().catch(fail);
+            return;
+          }
+          if (coverage.complete()) {
+            const sample = this.now() - writtenAt;
+            this.measuredRefreshMs = 0.7 * this.measuredRefreshMs + 0.3 * sample;
+            this.strayUntil = reRequested ? this.now() + deadline : 0;
+            done();
+          }
+        },
+        resize: () => fail(new Restart()),
+      };
+    });
   }
 
   /** Registers an update listener until it settles; handles abort, timeout and connection loss. */
@@ -331,7 +414,6 @@ export class RfbConnection {
   private startEpoch(): void {
     this.ready = false;
     this.epochCoverage = new Coverage(this.full());
-    if (this.epochCoverage.complete()) this.ready = true;      // a 0x0 framebuffer
     this.requestFull();
   }
 
@@ -343,7 +425,7 @@ export class RfbConnection {
 
   /** Keeps exactly one incremental request outstanding while a capture is pending or the window is warm. */
   private pump(): void {
-    if (this.closedError || !this.ready || this.incrementalOutstanding) return;
+    if (this.closedError || !this.ready || this.incrementalOutstanding || this.activeRefreshed > 0) return;
     const warm = this.activeCaptures > 0 || this.now() < this.warmUntil;
     if (!warm) return;
     this.incrementalOutstanding = true;
@@ -379,7 +461,7 @@ export class RfbConnection {
 
   private async readUpdate(offset: number): Promise<void> {
     this.inMessage = true;
-    for (const l of this.listeners) l.begin?.();
+    for (const l of [...this.listeners]) l.begin?.(offset);
     await this.reader.bytes(1);
     const count = await this.reader.u16();
     let pixels = false;
@@ -400,18 +482,22 @@ export class RfbConnection {
           if (width !== this.fb.width || height !== this.fb.height) {
             this.resize(width, height);
             if (this.screens_ !== null) this.setScreens(null);
+            pixels = false;            // rectangles before the resize painted the old framebuffer
           }
           break;
         case Encoding.ExtendedDesktopSize: {
           pixel = false;
           const screens = await readExtendedDesktopSize(this.reader);
-          this.extendedDesktopSize(y, width, height, screens);
+          if (this.extendedDesktopSize(y, width, height, screens)) pixels = false;
           break;
         }
         case Encoding.PointerPos:
           pixel = false;
-          this.pointerPos_ = { x, y, seq: ++this.pointerSeq };
-          this.emit('pointerPos', this.pointerPos_);
+          // A position outside the current framebuffer belongs to another size: not evidence.
+          if (x < this.fb.width && y < this.fb.height) {
+            this.pointerPos_ = { x, y, seq: ++this.pointerSeq };
+            this.emit('pointerPos', this.pointerPos_);
+          }
           break;
         case Encoding.QemuLedState: pixel = false; await this.reader.bytes(1); break;
         case Encoding.QemuPointerMotionChange:
@@ -439,7 +525,7 @@ export class RfbConnection {
     }
     if (!this.ready && this.epochCoverage.complete()) this.ready = true;
     this.incrementalOutstanding = false;
-    for (const l of [...this.listeners]) l.end?.(pixels);
+    for (const l of [...this.listeners]) l.end?.(pixels, offset);
     this.pump();
   }
 
@@ -447,14 +533,16 @@ export class RfbConnection {
    * The size and layout rule (§8.1.4). status != 0 reports a refused resize request and is ignored;
    * the same size with the same screens changes nothing, so -308 on every full answer cannot loop.
    */
-  private extendedDesktopSize(status: number, width: number, height: number, screens: RfbScreen[]): void {
-    if (status !== 0) return;
+  /** Returns true when the framebuffer was resized. */
+  private extendedDesktopSize(status: number, width: number, height: number, screens: RfbScreen[]): boolean {
+    if (status !== 0) return false;
     if (width !== this.fb.width || height !== this.fb.height) {
       this.resize(width, height);
       this.setScreens(screens);
-      return;
+      return true;
     }
     if (!sameScreens(this.screens_, screens)) this.setScreens(screens);
+    return false;
   }
 
   private setScreens(screens: RfbScreen[] | null): void {
@@ -465,11 +553,10 @@ export class RfbConnection {
 
   /** The resize procedure: reallocate, new epoch, not ready, one non-incremental request. */
   private resize(width: number, height: number): void {
-    if (width * height > this.opts.maxFramebufferPixels) {
-      throw tooLarge(width, height, this.opts.maxFramebufferPixels);
-    }
+    checkSize(width, height, this.opts.maxFramebufferPixels);
     this.fb = new Framebuffer(width, height);
     this.epoch_++;
+    this.pointerPos_ = null;          // a reported position of the old size addresses nothing now
     this.emit('resize', { width, height, epoch: this.epoch_ });
     for (const l of [...this.listeners]) l.resize?.();
     this.startEpoch();
@@ -478,6 +565,9 @@ export class RfbConnection {
   private async readCutText(): Promise<void> {
     await this.reader.bytes(3);
     const len = await this.reader.u32();
+    if (len > MAX_CUT_TEXT_DISCARD) {
+      throw new RfbError('PROTOCOL_ERROR', 'bad_frame', `the VNC server sent ${len} bytes of cut text`, { length: len });
+    }
     let truncated = false;
     let bytes: Uint8Array;
     if (len > MAX_CUT_TEXT) {
@@ -493,10 +583,12 @@ export class RfbConnection {
 
   /* ---- plumbing --------------------------------------------------------------------------- */
 
-  private send(data: Uint8Array): Promise<void> {
+  /** Serialised writes. beforeWrite runs in the same synchronous step as the stream write. */
+  private send(data: Uint8Array, beforeWrite?: () => void): Promise<void> {
     if (this.closedError) return Promise.reject(this.closedError);
     const p = this.writeChain.then(() => {
       if (this.closedError) throw this.closedError;
+      beforeWrite?.();
       return this.stream.write(data);
     });
     this.writeChain = p.catch(() => {});
@@ -507,13 +599,13 @@ export class RfbConnection {
     if (this.closedError) throw this.closedError;
   }
 
-  private fail(error: Error): void {
+  private fail(error: Error, graceful = false): void {
     if (this.closedError) return;
     this.closedError = error instanceof RfbError ? error : new RfbError('SESSION_LOST', 'io', error.message);
     for (const l of [...this.listeners]) l.closed?.(this.closedError);
     this.listeners.clear();
     this.zrle.close();
-    this.stream.close();
+    this.stream.close({ graceful });
     this.emit('closed', { error: this.closedError });
   }
 
@@ -533,6 +625,25 @@ function clip(r: FbRect, fb: { width: number; height: number }): FbRect | null {
   const y1 = Math.min(fb.height, r.y + r.height);
   if (x0 >= x1 || y0 >= y1) return null;
   return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+/** Waits for p, or rejects when the signal aborts first. */
+function untilOrAbort(p: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(() => { signal.removeEventListener('abort', onAbort); resolve(); });
+  });
+}
+
+/** A 0x0 framebuffer has no first frame to wait for, and one above the limit is refused. */
+function checkSize(w: number, h: number, max: number): void {
+  if (w === 0 || h === 0) {
+    throw new RfbError('PROTOCOL_ERROR', 'bad_frame', `the VNC server announced a ${w}x${h} framebuffer`, { width: w, height: h });
+  }
+  if (w * h > max) throw tooLarge(w, h, max);
 }
 
 function tooLarge(w: number, h: number, max: number): RfbError {

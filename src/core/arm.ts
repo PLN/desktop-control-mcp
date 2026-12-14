@@ -2,7 +2,7 @@
 import type { Capability } from '../api/backend.js';
 import type { Gate } from '../api/common.js';
 import type { FleetView, Requirement, Session, ToolDefinition } from '../api/frontend.js';
-import { err } from './errors.js';
+import { ConfigError, err } from './errors.js';
 
 export const ALL_GATES: readonly Gate[] = ['input', 'clipboard', 'media', 'power'];
 
@@ -19,7 +19,7 @@ export function parseCeiling(value: string | undefined, fallback: readonly Gate[
   const out = new Set<Gate>();
   for (const part of value.split(',').map((s) => s.trim()).filter(Boolean)) {
     if (!(ALL_GATES as readonly string[]).includes(part)) {
-      throw new Error(`${variable}: unknown gate "${part}" (gates: ${ALL_GATES.join(', ')})`);
+      throw new ConfigError(`${variable}: unknown gate "${part}" (gates: ${ALL_GATES.join(', ')})`);
     }
     out.add(part as Gate);
   }

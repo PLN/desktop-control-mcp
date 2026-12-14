@@ -17,7 +17,7 @@ function gate(o: { queueWaitMs?: number; heldMaxMs?: number; generation?: () => 
     target: 't', clock: systemClock, log: silentLogger, lock,
     queueWaitMs: o.queueWaitMs ?? 5000, heldMaxMs: o.heldMaxMs ?? 60_000,
     generation: o.generation ?? (() => 1),
-    release: async (ids) => { o.released?.push([...ids]); },
+    release: async (ids) => { o.released?.push([...ids]); return { released: [...ids], recorded: [], failed: [] }; },
     sweepIntervalMs: 20,
   });
   return { g, lock };

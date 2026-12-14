@@ -159,7 +159,14 @@ export interface PointerAdapter {
   nudge(req: NudgeRequest, signal: AbortSignal): Promise<MoveOutcome>;
   /** Acts at the current position. With `session`, the press is recorded as held by it (§4.2). */
   button(button: PointerButton, down: boolean, signal: AbortSignal, session?: Session): Promise<void>;
+  /**
+   * Press and release where the pointer is, count times. Once a press may have arrived the outcome
+   * is never "not sent"; a release that cannot be written is INPUT_STATE_UNKNOWN.
+   */
+  click(button: PointerButton, count: number, signal: AbortSignal): Promise<void>;
   scroll(by: Delta, signal: AbortSignal): Promise<void>;
+  /** Throws INVALID_ARGUMENT for a wheel movement this target cannot make. Sends nothing. */
+  checkScroll(by: Delta): void;
   /** Releases every held button on the target, whoever holds it. Runs inside an InputGate slot. */
   releaseAll(signal: AbortSignal): Promise<readonly string[]>;
   /** Press at `from`, move to `to`, release. The release is guaranteed (§5.9). */

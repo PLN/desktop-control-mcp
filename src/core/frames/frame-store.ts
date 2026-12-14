@@ -47,9 +47,18 @@ export class FrameStore {
   add(record: FrameRecord): void {
     const s = this.of(record.session);
     s.records.push(record);
+    let evictedDefault = false;
     while (s.records.length > this.capacity) {
       const evicted = s.records.shift()!;
-      if (s.defaultId === evicted.id) s.defaultId = null;
+      if (s.defaultId === evicted.id) evictedDefault = true;
+    }
+    if (evictedDefault) {
+      // The default is the retained view with the highest request sequence, whatever order the
+      // records were added in.
+      let best: FrameRecord | null = null;
+      for (const r of s.records) if (r.kind === 'view' && (!best || r.requestSeq > best.requestSeq)) best = r;
+      s.defaultId = best?.id ?? null;
+      return;
     }
     if (record.kind === 'view') {
       const current = s.defaultId ? s.records.find((r) => r.id === s.defaultId) : undefined;

@@ -7,9 +7,9 @@ import type { PointerButton, PointerMode, PointerModeState } from '../api/facets
 import type { Session, TargetHandle } from '../api/frontend.js';
 import type { DomCode } from '../api/keys.js';
 import type { TargetStatus } from '../api/services.js';
-import { err, isControlError, toControlError, type ControlError } from './errors.js';
+import { abortedError, err, toControlError, type ControlError } from './errors.js';
 import { FramePipelineImpl } from './frames/pipeline.js';
-import { InputGateImpl } from './input-gate.js';
+import { InputGateImpl, type ReleaseResult } from './input-gate.js';
 import { LAYOUTS } from './keys/layouts/index.js';
 import { KeyboardServiceImpl } from './keys/service.js';
 import { PointerAdapterImpl } from './pointer/adapter.js';
@@ -23,6 +23,14 @@ export const BACKOFF_MS = [1000, 2000, 5000, 15000] as const;
 /** AUTH_FAILED is cached this long: VNC servers block an address after repeated failures. */
 export const AUTH_FAILURE_HOLD_MS = 30_000;
 export const PROBE_CACHE_MS = 5000;
+/** Releasing held input at shutdown, waiting for a running input call included, takes at most this long. */
+export const SHUTDOWN_BUDGET_MS = 2000;
+
+function abortedController(reason: unknown): AbortController {
+  const c = new AbortController();
+  c.abort(reason);
+  return c;
+}
 
 export interface RuntimeDeps {
   readonly clock: Clock;
@@ -57,6 +65,10 @@ export class TargetRuntimeImpl implements TargetHandle {
   private backoff: { attempts: number; until: number; error: ControlError } | null = null;
   private probeCache: { at: number; value: BackendProbe } | null = null;
   private shuttingDown = false;
+  private shutdownDone: Promise<void> | null = null;
+  private readonly shutdownCtl = new AbortController();
+  /** Aborts when the current connection is lost: input of one connection is never sent on the next. */
+  private liveCtl: AbortController;
   private readonly log: Logger;
 
   constructor(readonly entry: RegistryTarget, readonly backend: TargetBackend, private readonly deps: RuntimeDeps) {
@@ -64,6 +76,7 @@ export class TargetRuntimeImpl implements TargetHandle {
     this.capabilities = entry.capabilities;
     this.config = entry.config;
     this.log = deps.log;
+    this.liveCtl = abortedController(err('SESSION_LOST', 'the target is not connected', { target: entry.name }));
     const { clock } = deps;
     this.lock = new TargetLockImpl(this.name, clock);
     this.gate = new InputGateImpl({
@@ -77,6 +90,7 @@ export class TargetRuntimeImpl implements TargetHandle {
       target: this.name, clock, defaults: this.config.screenshot, limitInputPixels: deps.limitInputPixels,
       screen: () => backend.facets.screen,
       acquire: (signal) => this.acquire(signal),
+      retryRead: (signal, fn) => this.retryRead(signal, fn),
       generation: () => this.gen,
       epoch: () => this.epoch_,
       noteEpoch: (e) => { if (e !== this.epoch_) { this.epoch_ = e; this.pointer.invalidate(); } },
@@ -85,6 +99,7 @@ export class TargetRuntimeImpl implements TargetHandle {
     this.keyboard = new KeyboardServiceImpl({
       target: this.name, clock, layout: LAYOUTS.get(this.config.keyboardLayout)!, gate: this.gate,
       keyboard: () => backend.facets.keyboard, unreleased,
+      live: () => this.liveCtl.signal,
     });
     this.pointer = new PointerAdapterImpl({
       target: this.name, clock, config: this.config.pointer, gate: this.gate,
@@ -93,6 +108,8 @@ export class TargetRuntimeImpl implements TargetHandle {
       generation: () => this.gen,
       epoch: () => this.epoch_,
       unreleased,
+      live: () => this.liveCtl.signal,
+      cleared: (ids) => { for (const id of ids) this.cleanupRecord.delete(id); },
     });
     this.clipboard = new ClipboardServiceImpl(this.name, clock, () => backend.facets.clipboard, this.keyboard);
     this.power = new PowerServiceImpl(this.name, () => backend.facets.power);
@@ -110,6 +127,10 @@ export class TargetRuntimeImpl implements TargetHandle {
   generation(): number { return this.gen; }
   epoch(): number { return this.epoch_; }
   layoutRev(): number { return this.layoutRev_; }
+  /** The signal of the current connection: aborted once it is lost. */
+  live(): AbortSignal { return this.liveCtl.signal; }
+  /** Aborted when the server shuts down. */
+  get shutdownSignal(): AbortSignal { return this.shutdownCtl.signal; }
 
   armed(gate: Gate, session: Session): boolean {
     return session.ceiling.has(gate) && this.entry.arm.has(gate);
@@ -120,20 +141,23 @@ export class TargetRuntimeImpl implements TargetHandle {
 
   /**
    * Connects if needed, finishes reconnect cleanup, and holds the session open until the returned
-   * release is called. Always called outside the InputGate (§4.2).
+   * release is called. Always called outside the InputGate (§4.2). Nobody gets past a connect, or
+   * the reconnect cleanup that belongs to it, before both have finished.
    */
   async acquire(signal: AbortSignal): Promise<() => void> {
-    if (this.shuttingDown) throw err('SESSION_LOST', 'the server is shutting down', { target: this.name, input: 'not_sent' });
+    if (this.shuttingDown) throw err('SESSION_LOST', 'the server is shutting down', { target: this.name, input: 'not_sent', retryable: false });
+    if (signal.aborted) throw abortedError(signal, 'the call was cancelled before it connected', { target: this.name, input: 'not_sent' });
     const now = this.deps.clock.now();
     if (this.authFailure && now < this.authFailure.until) {
       throw withRetry(this.authFailure.error, Math.ceil(this.authFailure.until - now));
     }
-    if (this.backend.session().state !== 'connected') {
+    if (this.connecting || this.backend.session().state !== 'connected') {
       if (!this.connecting && this.backoff && now < this.backoff.until) {
         throw withRetry(this.backoff.error, Math.ceil(this.backoff.until - now));
       }
       await raceSignal(this.connectShared(), signal);
     }
+    if (this.shuttingDown) throw err('SESSION_LOST', 'the server is shutting down', { target: this.name, input: 'not_sent', retryable: false });
     this.holders++;
     this.cancelLinger();
     let released = false;
@@ -145,65 +169,92 @@ export class TargetRuntimeImpl implements TargetHandle {
     };
   }
 
+  /** Connect, new generation, reconnect cleanup: one shared promise that callers wait for as a whole. */
   private connectShared(): Promise<void> {
     if (this.connecting) return this.connecting;
-    this.connecting = (async () => {
+    const p = (async () => {
+      await Promise.resolve();          // this.connecting is set before anything below can run
       try {
-        await this.backend.connect(AbortSignal.timeout(this.config.connectTimeoutMs));
-      } catch (e) {
-        const ce = toControlError(e, this.deps.redactor);
-        const now = this.deps.clock.now();
-        if (ce.body.code === 'AUTH_FAILED') {
-          this.authFailure = { error: ce, until: now + AUTH_FAILURE_HOLD_MS };
-          this.log.warn('authentication failed; not retried automatically', { target: this.name, cause: ce.body.cause, holdMs: AUTH_FAILURE_HOLD_MS });
-        } else {
-          const attempts = (this.backoff?.attempts ?? 0) + 1;
-          this.backoff = { attempts, until: now + BACKOFF_MS[Math.min(attempts, BACKOFF_MS.length) - 1]!, error: ce };
+        try {
+          await this.backend.connect(AbortSignal.any([AbortSignal.timeout(this.config.connectTimeoutMs), this.shutdownCtl.signal]));
+        } catch (e) {
+          const ce = toControlError(e, this.deps.redactor);
+          const now = this.deps.clock.now();
+          if (ce.body.code === 'AUTH_FAILED') {
+            this.authFailure = { error: ce, until: now + AUTH_FAILURE_HOLD_MS };
+            this.log.warn('authentication failed; not retried automatically', { target: this.name, cause: ce.body.cause, holdMs: AUTH_FAILURE_HOLD_MS });
+          } else if (!this.shuttingDown) {
+            const attempts = (this.backoff?.attempts ?? 0) + 1;
+            this.backoff = { attempts, until: now + BACKOFF_MS[Math.min(attempts, BACKOFF_MS.length) - 1]!, error: ce };
+          }
+          throw ce;
         }
-        throw ce;
+        this.backoff = null;
+        this.authFailure = null;
+        this.probeCache = null;
+        this.gen++;
+        this.liveCtl = new AbortController();
+        this.pointer.invalidate();
+        this.log.info('connected', { target: this.name, generation: this.gen, detail: this.backend.session().detail });
+        await this.replayCleanup();
+        // A connect whose callers all gave up still closes again by itself.
+        if (this.holders === 0) this.startLinger();
       } finally {
         this.connecting = null;
       }
-      this.backoff = null;
-      this.authFailure = null;
-      this.gen++;
-      this.pointer.invalidate();
-      this.log.info('connected', { target: this.name, generation: this.gen, detail: this.backend.session().detail });
-      await this.replayCleanup();
     })();
-    return this.connecting;
+    this.connecting = p;
+    return p;
   }
 
-  /** Before acquire resolves for anyone: key-up and button-up for everything in the cleanup record. */
+  /**
+   * Before acquire resolves for anyone: key-up and button-up for everything in the cleanup record.
+   * An entry leaves the record only when its release was sent.
+   */
   private async replayCleanup(): Promise<void> {
     if (this.cleanupRecord.size === 0) return;
     const ids = [...this.cleanupRecord];
-    this.cleanupRecord.clear();
+    const released: string[] = [];
     const notSent: string[] = [];
     const signal = AbortSignal.timeout(2000);
     for (const id of ids) {
       try {
         await this.sendRelease(id, signal);
+        this.cleanupRecord.delete(id);
+        released.push(id);
       } catch (e) {
-        notSent.push(`${id}: ${isControlError(e) ? e.body.code : String(e)}`);
+        if (id.startsWith('button ')) this.pointer.noteReleaseOwed(id);
+        const ce = toControlError(e, this.deps.redactor);
+        notSent.push(`${id}: ${ce.body.code}${ce.body.cause ? `/${ce.body.cause}` : ''}`);
       }
     }
-    this.log.info('reconnect cleanup: released input held before the connection was lost', { target: this.name, released: ids, notSent });
+    this.log.info('reconnect cleanup: released input held before the connection was lost', { target: this.name, released, notSent });
   }
 
   /** The InputGate's release path: sends the ups now, or records them when there is no connection. */
-  private async releaseIds(ids: readonly string[], signal: AbortSignal): Promise<void> {
-    if (this.backend.session().state !== 'connected') {
-      for (const id of ids) this.cleanupRecord.add(id);
-      return;
-    }
+  private async releaseIds(ids: readonly string[], signal: AbortSignal): Promise<ReleaseResult> {
+    const result: ReleaseResult = { released: [], recorded: [], failed: [] };
     for (const id of ids) {
+      if (this.backend.session().state !== 'connected') {
+        this.cleanupRecord.add(id);
+        result.recorded.push(id);
+        continue;
+      }
       try {
         await this.sendRelease(id, signal);
-      } catch {
-        this.cleanupRecord.add(id);
+        result.released.push(id);
+      } catch (e) {
+        if (this.backend.session().state !== 'connected') {
+          this.cleanupRecord.add(id);
+          result.recorded.push(id);
+          continue;
+        }
+        if (id.startsWith('button ')) this.pointer.noteReleaseOwed(id);
+        const ce = toControlError(e, this.deps.redactor);
+        result.failed.push({ id, error: `${ce.body.code}${ce.body.cause ? `/${ce.body.cause}` : ''}: ${ce.body.situation}` });
       }
     }
+    return result;
   }
 
   private async sendRelease(id: string, signal: AbortSignal): Promise<void> {
@@ -216,6 +267,7 @@ export class TargetRuntimeImpl implements TargetHandle {
   }
 
   private onDisconnected(error: ErrorBody | undefined): void {
+    this.liveCtl.abort(err('SESSION_LOST', 'the connection to the target was lost', { target: this.name, retryable: true, ...(error ? { details: { error } } : {}) }));
     this.pointer.invalidate();
     for (const h of this.gate.takeHolds()) this.cleanupRecord.add(h.id);
     this.probeCache = null;
@@ -243,22 +295,31 @@ export class TargetRuntimeImpl implements TargetHandle {
     if (this.holders > 0 || this.backend.session().state !== 'connected') return;
     // Held input postpones the idle disconnect, for as long as its owner is alive (§4.2).
     if (this.gate.held().length > 0) { this.startLinger(); return; }
-    void this.gate.transition('idle disconnect', () => this.backend.disconnect('idle'), { maxWaitMs: 30_000, held: 'release' })
+    void this.gate.transition('idle disconnect', async () => {
+      // Checked again in the slot: a call may have started, or created a hold, while this waited.
+      if (this.holders > 0 || this.connecting || this.linger || this.backend.session().state !== 'connected') return;
+      if (this.gate.held().length > 0) { this.startLinger(); return; }
+      await this.backend.disconnect('idle');
+    }, { maxWaitMs: 30_000, held: 'keep' })
       .catch((e: unknown) => this.log.warn('idle disconnect failed', { target: this.name, error: e }));
   }
 
-  /** Session closed: release what it holds, drop its frames. */
+  /**
+   * Session closed: drop its frames and release what it holds. The release takes its turn behind a
+   * call of the session that is still running, which may be about to create a hold.
+   */
   async closeSession(sessionId: string): Promise<void> {
     this.frames.dropSession(sessionId);
-    await this.gate.releaseWhere((h) => h.session === sessionId, `session ${sessionId} closed`).catch((e: unknown) => {
+    await this.gate.releaseWhere((h) => h.session === sessionId, `session ${sessionId} closed`, 30_000, { queueAlways: this.gate.busy() }).catch((e: unknown) => {
       this.log.warn('could not release input of a closed session', { target: this.name, session: sessionId, error: e });
     });
   }
 
-  /** Passive (§4.4): connected, the live state; otherwise one unauthenticated look. Cached 5 s. */
+  /** Passive (§4.4): connected, the live state; otherwise one unauthenticated look, cached 5 s. */
   async probe(signal: AbortSignal): Promise<BackendProbe> {
+    const connected = this.backend.session().state === 'connected';
     const now = this.deps.clock.now();
-    if (this.probeCache && now - this.probeCache.at < PROBE_CACHE_MS) return this.probeCache.value;
+    if (!connected && this.probeCache && now - this.probeCache.at < PROBE_CACHE_MS) return this.probeCache.value;
     let value: BackendProbe;
     try {
       value = await this.backend.probe(signal);
@@ -266,8 +327,23 @@ export class TargetRuntimeImpl implements TargetHandle {
       value = { reachable: false, error: toControlError(e, this.deps.redactor).body };
     }
     if (value.error && value.error.target === undefined) value = { ...value, error: { ...value.error, target: this.name } };
-    this.probeCache = { at: this.deps.clock.now(), value };
+    this.probeCache = connected ? null : { at: this.deps.clock.now(), value };
     return value;
+  }
+
+  /**
+   * A read (a capture) that failed because the connection was lost is tried once more on a new one
+   * (§4.2). Never for authentication failures, and never for input.
+   */
+  async retryRead<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (e) {
+      const ce = toControlError(e, this.deps.redactor);
+      if (signal.aborted || this.shuttingDown || ce.body.code !== 'SESSION_LOST') throw e;
+      this.log.info('a read failed on a lost connection; trying once more', { target: this.name, cause: ce.body.cause });
+      return fn();
+    }
   }
 
   sessionInfo(): TargetStatus['session'] {
@@ -301,22 +377,31 @@ export class TargetRuntimeImpl implements TargetHandle {
     return buildStatus(this, session, signal, this.deps.clock);
   }
 
-  /** Releases held input (2 s budget), disconnects and stops the gate (§4.1 Shutdown). */
-  async shutdown(): Promise<void> {
-    this.shuttingDown = true;
-    this.cancelLinger();
-    try {
-      if (this.backend.session().state === 'connected' && this.gate.held().length > 0) {
-        await Promise.race([
-          this.gate.releaseWhere(() => true, 'shutdown', 2000),
-          new Promise((r) => setTimeout(r, 2000).unref()),
-        ]);
+  /**
+   * Shutdown (§4.1): admits nothing new, aborts what is in flight, lets a running input call finish
+   * its own releases, releases what is still held, then disconnects in an orderly way. Waiting and
+   * releasing share one budget of SHUTDOWN_BUDGET_MS.
+   */
+  shutdown(): Promise<void> {
+    this.shutdownDone ??= (async () => {
+      this.shuttingDown = true;
+      this.shutdownCtl.abort(err('SESSION_LOST', 'the server is shutting down', { target: this.name, retryable: false }));
+      this.cancelLinger();
+      const deadline = this.deps.clock.now() + SHUTDOWN_BUDGET_MS;
+      const left = () => Math.max(1, Math.round(deadline - this.deps.clock.now()));
+      try {
+        if (this.backend.session().state === 'connected' && (this.gate.busy() || this.gate.held().length > 0)) {
+          await this.gate.transition('shutdown', async () => {
+            if (this.gate.held().length > 0) await this.gate.releaseNow(() => true, 'shutdown', left());
+          }, { maxWaitMs: left(), held: 'keep' });
+        }
+      } catch (e) {
+        this.log.warn('could not release held input at shutdown', { target: this.name, error: e });
       }
-    } catch (e) {
-      this.log.warn('could not release held input at shutdown', { target: this.name, error: e });
-    }
-    this.gate.close();
-    await this.backend.disconnect('shutdown').catch(() => {});
+      this.gate.close();
+      await this.backend.disconnect('shutdown').catch(() => {});
+    })();
+    return this.shutdownDone;
   }
 }
 
@@ -334,9 +419,9 @@ function withRetry(e: ControlError, retryAfterMs: number): ControlError {
 
 /** Waits for a shared promise, giving up (for this caller only) when its signal aborts. */
 function raceSignal<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason);
+  if (signal.aborted) return Promise.reject(abortedError(signal, 'the call was cancelled while the target connected', { input: 'not_sent' }));
   return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
+    const onAbort = () => reject(abortedError(signal, 'the call was cancelled while the target connected', { input: 'not_sent' }));
     signal.addEventListener('abort', onAbort, { once: true });
     p.then(
       (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },

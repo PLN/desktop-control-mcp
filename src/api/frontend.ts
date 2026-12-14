@@ -49,6 +49,8 @@ export interface Session {
   readonly id: string;
   readonly transport: string;
   readonly ceiling: ReadonlySet<Gate>;
+  /** Aborts when the session closes: its calls still queued or running are cancelled. */
+  readonly signal?: AbortSignal;
   /** Drops the session's frames and releases every key and button it holds (§4.2). */
   close(): void;
 }

@@ -36,24 +36,47 @@ export function charEvents(ch: string, shift: 'server' | 'client', layout: KeyLa
 /**
  * Key strokes for combinations: the keysym must agree with the modifiers this client holds, so
  * ShiftLeft+Digit1 sends Shift_L, then the shifted keysym 0x21, not 0x31 (§7.3). A key-up repeats
- * the keysym its key-down sent.
+ * the keysym its key-down sent, also when the key-up is sent on a later connection by reconnect
+ * cleanup: the mapper outlives connections, and forgets a key only once its key-up was written.
  */
 export class KeyStrokeMapper {
   private readonly downSyms = new Map<DomCode, number>();
 
-  keysym(code: DomCode, down: boolean): number {
+  /** The keysym a key-down of this code sends now. Records nothing. */
+  downKeysym(code: DomCode): number {
     const row = KEY_TABLE.get(code);
     if (!row) throw new RangeError(`no keysym for ${code}`);
-    if (!down) {
-      const sent = this.downSyms.get(code);
-      this.downSyms.delete(code);
-      return sent ?? row.keysym;
+    return this.shiftHeld() && !isShift(code) && row.shifted !== undefined ? row.shifted : row.keysym;
+  }
+
+  /** A key-down that may have reached the server. */
+  noteDown(code: DomCode, keysym: number): void { this.downSyms.set(code, keysym); }
+
+  /** The keysym a key-up of this code sends: the one its key-down sent. */
+  upKeysym(code: DomCode): number {
+    const sent = this.downSyms.get(code);
+    if (sent !== undefined) return sent;
+    const row = KEY_TABLE.get(code);
+    if (!row) throw new RangeError(`no keysym for ${code}`);
+    return row.keysym;
+  }
+
+  /** The key-up was written. */
+  noteUp(code: DomCode): void { this.downSyms.delete(code); }
+
+  /** Both steps at once, for scripts that write the event themselves. */
+  keysym(code: DomCode, down: boolean): number {
+    if (down) {
+      const sym = this.downKeysym(code);
+      this.noteDown(code, sym);
+      return sym;
     }
-    const shiftHeld = [...this.downSyms.keys()].some(isShift);
-    const sym = shiftHeld && !isShift(code) && row.shifted !== undefined ? row.shifted : row.keysym;
-    this.downSyms.set(code, sym);
+    const sym = this.upKeysym(code);
+    this.noteUp(code);
     return sym;
   }
+
+  shiftHeld(): boolean { return [...this.downSyms.keys()].some(isShift); }
 
   /** Keys this client believes are down. */
   held(): DomCode[] { return [...this.downSyms.keys()]; }

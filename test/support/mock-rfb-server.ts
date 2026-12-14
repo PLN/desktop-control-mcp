@@ -6,7 +6,8 @@ import crypto from 'node:crypto';
 import net from 'node:net';
 import zlib from 'node:zlib';
 
-export type MockSecurity = 'none' | 'vnc' | 'refuse' | 'too-many' | 'rfb33';
+/** none-fail: security type None is chosen, then SecurityResult reports a failure. */
+export type MockSecurity = 'none' | 'vnc' | 'refuse' | 'too-many' | 'rfb33' | 'none-fail';
 export type ZrleSub = 'auto' | 'raw' | 'solid' | 'packed' | 'plain-rle' | 'palette-rle';
 export interface MockScreen { id: number; x: number; y: number; width: number; height: number; flags: number }
 export interface Rect { x: number; y: number; width: number; height: number }
@@ -120,6 +121,8 @@ export class MockRfbServer {
   zrleSub: ZrleSub;
   /** Answer each non-incremental request with pixels plus −308 for the current size and screens. */
   edsOnFull = false;
+  /** With edsOnFull: the −308 goes in an update of its own, before the one with the pixels. */
+  edsSeparate = false;
   /** Ignore non-incremental requests (a stalled first frame). */
   ignoreFull = false;
   /** Queue answers to incremental requests until releaseHeld(). */
@@ -202,6 +205,17 @@ export class MockRfbServer {
     const c = [...this.sockets][0];
     if (!c) throw new Error('no client');
     return c.serial(() => this.buildUpdate(c, rects));
+  }
+
+  /**
+   * One ZRLE rectangle whose decompressed payload is exactly these bytes, compressed through the
+   * connection's own zlib stream (faults: payloads larger than the rectangle can hold).
+   */
+  async sendZrlePayload(rect: Rect, payload: Buffer): Promise<void> {
+    await Promise.all([...this.sockets].map((c) => c.serial(async () => {
+      const compressed = await this.compress(c, payload);
+      this.write(c, Buffer.concat([Buffer.from([0, 0]), u16(1), rectHeader(rect.x, rect.y, rect.width, rect.height, enc.ZRLE), u32(compressed.length), compressed]));
+    })));
   }
 
   /** Raw bytes to every client (faults: unknown message types, partial rectangles). */
@@ -302,7 +316,7 @@ export class MockRfbServer {
         sock.end(Buffer.concat([Buffer.from([0]), u32(reason.length), reason]));
         return;
       }
-      const offered = sec === 'none' ? 1 : 2;
+      const offered = sec === 'none' || sec === 'none-fail' ? 1 : 2;
       sock.write(Buffer.from([1, offered]));
       const chosen = (await rd.read(1))[0];
       if (chosen !== offered) { sock.end(); return; }
@@ -317,6 +331,11 @@ export class MockRfbServer {
           sock.end(Buffer.concat([u32(1), u32(reason.length), reason]));
           return;
         }
+      }
+      if (sec === 'none-fail') {
+        const reason = Buffer.from('this server accepts no connections now', 'latin1');
+        sock.end(Buffer.concat([u32(1), u32(reason.length), reason]));
+        return;
       }
       sock.write(u32(0));
       await rd.read(1);                                     // ClientInit: shared flag
@@ -398,9 +417,11 @@ export class MockRfbServer {
     if (d && r && d.x >= r.x && d.y >= r.y && d.x + d.width <= r.x + r.width && d.y + d.height <= r.y + r.height) this.dirty = null;
     const rects: MockRect[] = [];
     if (r) rects.push(this.encoding === 'zrle' ? { kind: 'zrle', rect: r, sub: this.zrleSub } : { kind: 'raw', rect: r });
-    if (this.edsOnFull) rects.push({ kind: 'eds', width: this.width, height: this.height, screens: this.screens });
+    const eds: MockRect = { kind: 'eds', width: this.width, height: this.height, screens: this.screens };
+    if (this.edsOnFull && !this.edsSeparate) rects.push(eds);
     // Answers already queued for this client go first: the server writes its socket in order.
     if (c.held.length) this.releaseHeldFor(c);
+    if (this.edsOnFull && this.edsSeparate) this.write(c, await this.buildUpdate(c, [eds]));
     this.write(c, await this.buildUpdate(c, rects));
   }
 

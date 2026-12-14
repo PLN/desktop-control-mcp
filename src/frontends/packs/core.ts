@@ -3,10 +3,8 @@ import type { Session, TargetHandle, ToolCall, ToolDefinition, ToolPack, ToolRes
 import type { PointerButton } from '../../api/facets.js';
 import type { Point } from '../../api/geometry.js';
 import type { FrameRecord, MoveOutcome, TargetStatus } from '../../api/services.js';
-import { sleep } from '../../core/clock.js';
-import { err } from '../../core/errors.js';
+import { err, isControlError } from '../../core/errors.js';
 import { FRAME_ID_PATTERN } from '../../core/frames/frame-store.js';
-import { CLICK_HOLD_MS, DOUBLE_CLICK_GAP_MS } from '../../core/pointer/adapter.js';
 import { TARGET_NAME } from '../../core/registry.js';
 import { f, type Infer } from '../../core/schema.js';
 
@@ -283,15 +281,7 @@ const desktopMouseClick: ToolDefinition<Infer<typeof clickArgs>> = {
       o = await t.pointer.moveTo({ to: m.source, purpose: 'user', ...(args.tolerancePx !== undefined ? { tolerancePx: args.tolerancePx } : {}) }, call.signal);
     }
     if (action === 'click') {
-      for (let i = 0; i < count; i++) {
-        if (i > 0) await sleep(DOUBLE_CLICK_GAP_MS, call.signal);
-        await t.pointer.button(b, true, call.signal);
-        try {
-          await sleep(CLICK_HOLD_MS, call.signal).catch(() => {});
-        } finally {
-          await t.pointer.button(b, false, AbortSignal.timeout(2000));
-        }
-      }
+      await t.pointer.click(b, count, call.signal);
     } else {
       await t.pointer.button(b, action === 'down', call.signal, call.session);
     }
@@ -322,11 +312,13 @@ const desktopMouseScroll: ToolDefinition<Infer<typeof scrollArgs>> = {
   async run(args, call) {
     const t = need(call.target);
     const at = pair(args, 'x', 'y');
+    const dx = args.dx ?? 0;
+    // Refused before the move: an unsupported horizontal scroll must not move the pointer either.
+    t.pointer.checkScroll({ dx, dy: args.dy });
     if (at) {
       const m = t.frames.toSource(call.session, at, args.frameId);
       await t.pointer.moveTo({ to: m.source, purpose: 'user' }, call.signal);
     }
-    const dx = args.dx ?? 0;
     await t.pointer.scroll({ dx, dy: args.dy }, call.signal);
     return { text: `${t.name}: sent ${Math.abs(args.dy) + Math.abs(dx)} wheel detents (dy ${args.dy}${dx ? `, dx ${dx}` : ''}).`, structured: { target: t.name, dy: args.dy, dx } };
   },
@@ -368,9 +360,30 @@ const desktopReleaseAll: ToolDefinition<Infer<typeof releaseArgs>> = {
   sendsInput: () => true,
   async run(_args, call): Promise<ToolResult> {
     const t = need(call.target);
-    const keys = t.capabilities.has('keyboard') ? await t.keyboard.releaseAll(call.signal) : [];
-    const buttons = t.capabilities.has('pointer') ? await t.pointer.releaseAll(call.signal) : [];
-    const all = [...keys, ...buttons];
+    const all: string[] = [];
+    const failed: unknown[] = [];
+    const steps = [
+      ...(t.capabilities.has('keyboard') ? [() => t.keyboard.releaseAll(call.signal)] : []),
+      ...(t.capabilities.has('pointer') ? [() => t.pointer.releaseAll(call.signal)] : []),
+    ];
+    for (const step of steps) {
+      try {
+        all.push(...await step());
+      } catch (e) {
+        const details = isControlError(e) ? e.body.details : undefined;
+        if (Array.isArray(details?.released)) all.push(...(details.released as string[]));
+        failed.push(...(Array.isArray(details?.failed) ? details.failed as unknown[] : []), ...(Array.isArray(details?.recordedForReconnect) ? details.recordedForReconnect as unknown[] : []));
+        if (!isControlError(e) || e.body.code !== 'INPUT_STATE_UNKNOWN') throw e;
+      }
+    }
+    if (failed.length) {
+      // Only what was actually released is reported released; the rest is still held.
+      throw err('INPUT_STATE_UNKNOWN', `${all.length ? `released ${all.join(', ')}, but ` : ''}could not release ${failed.map((f) => (typeof f === 'string' ? f : (f as { id: string }).id)).join(', ')}; it is still held`, {
+        target: t.name, cause: 'release_failed', input: 'unknown', retryable: false,
+        next: [{ tool: 'desktop_screenshot', args: { target: t.name } }],
+        details: { released: all, failed },
+      });
+    }
     return {
       text: all.length ? `${t.name}: released ${all.join(', ')}.` : `${t.name}: nothing was held.`,
       structured: { target: t.name, released: all },

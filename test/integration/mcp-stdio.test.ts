@@ -64,3 +64,31 @@ test('MCP stdio: list tools, screenshot, type, and a held key released when the 
     await mock.close();
   }
 });
+
+test('MCP stdio: the client going away in the middle of a held combo releases every key of it', async () => {
+  const mock = await MockRfbServer.start({ width: 64, height: 48 });
+  const registry = { targets: { lab: { backend: 'vnc', armInput: true, vnc: { host: '127.0.0.1', port: mock.port, tls: { mode: 'plain' } } } } };
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [MAIN],
+    env: { ...process.env as Record<string, string>, DCM_TARGETS: JSON.stringify(registry), DCM_LOG_LEVEL: 'error' },
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'dcm-test', version: '0' });
+  try {
+    await client.connect(transport);
+    const pending = client.callTool({ name: 'desktop_key', arguments: { key: 'Ctrl+Shift+1', holdMs: 3000 } }).catch(() => undefined);
+    await mock.waitFor(() => mock.keys().length === 3);
+    const t0 = Date.now();
+    await client.close();
+    await pending;
+    await mock.waitFor(() => mock.keys().length === 6);
+    assert.ok(Date.now() - t0 < 2000, 'released well before the hold would have ended');
+    assert.deepEqual(mock.keys().map((k) => [k.keysym, k.down]), [
+      [0xffe3, true], [0xffe1, true], [0x21, true],
+      [0x21, false], [0xffe1, false], [0xffe3, false],
+    ]);
+  } finally {
+    await mock.close();
+  }
+});

@@ -10,13 +10,14 @@ import type {
   SignalFacet, TypeOutcome, TypeRequest,
 } from '../../api/facets.js';
 import type { Delta, Point, Size } from '../../api/geometry.js';
-import { err, isControlError, type ControlError } from '../../core/errors.js';
+import { err, isControlError, withDefaults, type ControlError } from '../../core/errors.js';
 import { RfbConnection } from '../../rfb/connection.js';
-import { isRfbError, RfbError } from '../../rfb/errors.js';
+import { isRfbError } from '../../rfb/errors.js';
 import { Encoding, latin1Decode, latin1Encode } from '../../rfb/messages.js';
 import { TcpStream } from '../../rfb/tcp-stream.js';
+import { cleanupSignal } from '../../core/clock.js';
 import { parseVncConfig, type EncodingName, type VncConfig } from './config.js';
-import { charEvents, KeyStrokeMapper } from './keysym.js';
+import { charEvents, KeyStrokeMapper, XK_Shift_L } from './keysym.js';
 
 export const PROBE_TIMEOUT_MS = 5000;
 const MAX_CUT_TEXT = 256 * 1024;
@@ -58,6 +59,11 @@ export class VncTargetBackend implements TargetBackend {
   private readonly mapper = new KeyStrokeMapper();
   private mask = 0;
   private lastPos: Point | null = null;
+  /**
+   * Where a button held across a live resize is released: the last position clamped into the new
+   * framebuffer. Only releases use it; a press or a wheel event still needs a known position.
+   */
+  private releasePos: Point | null = null;
   private readonly listeners = new Map<keyof BackendEvents, Set<Listener<keyof BackendEvents>>>();
   private deliberateClose = false;
   private readonly endpoint: string;
@@ -140,12 +146,17 @@ export class VncTargetBackend implements TargetBackend {
   private attach(conn: RfbConnection): void {
     this.conn = conn;
     this.deliberateClose = false;
-    this.mapper.reset();
+    // The key mapper is kept: reconnect cleanup releases keys with the keysyms their downs sent.
     this.mask = 0;
     this.lastPos = null;          // starts as null on every connection (§8.1.6)
+    this.releasePos = null;
     this.lastEpoch = conn.epoch;
     conn.on('resize', ({ width, height, epoch }) => {
       this.lastEpoch = epoch;
+      if (this.mask !== 0) {
+        const p = this.lastPos ?? this.releasePos;
+        if (p) this.releasePos = { x: Math.min(p.x, width - 1), y: Math.min(p.y, height - 1) };
+      }
       this.lastPos = null;
       this.emit('resize', { size: { width, height }, epoch });
     });
@@ -161,9 +172,9 @@ export class VncTargetBackend implements TargetBackend {
   private onClosed(conn: RfbConnection, error: Error | undefined): void {
     if (this.conn !== conn) return;
     this.conn = null;
-    this.mapper.reset();
     this.mask = 0;
     this.lastPos = null;
+    this.releasePos = null;
     this.setState('disconnected');
     const deliberate = this.deliberateClose;
     this.deliberateClose = false;
@@ -187,6 +198,7 @@ export class VncTargetBackend implements TargetBackend {
       return { reachable: true, picture: this.picture(), notes: [conn.describe()] };
     }
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]);
+    if (timeout.aborted) return { reachable: false, error: timeoutFor('connect', { endpoint: this.endpoint, phase: 'connect' }).body };
     let stream: TcpStream | null = null;
     try {
       stream = await TcpStream.connect(this.cfg.host, this.cfg.port, { signal: timeout });
@@ -244,33 +256,61 @@ export class VncTargetBackend implements TargetBackend {
 
   private layout(): readonly ReportedDisplay[] | null {
     const screens = this.conn?.screens;
-    if (!screens) return null;
+    if (!screens || screens.length === 0) return null;
     // RFB leaves the screen flags unused: no primary is derived from them (§6.3).
     return screens.map((s) => ({ x: s.x, y: s.y, width: s.width, height: s.height }));
   }
 
   /* ---- keyboard --------------------------------------------------------------------------- */
 
-  private async key(stroke: KeyStroke, _signal: AbortSignal): Promise<void> {
+  private async key(stroke: KeyStroke, signal: AbortSignal): Promise<void> {
     const conn = this.requireConn('not_sent');
-    const keysym = this.mapper.keysym(stroke.code, stroke.down);
-    await this.writeInput(() => conn.keyEvent(keysym, stroke.down));
+    if (stroke.down) {
+      const keysym = this.mapper.downKeysym(stroke.code);
+      try {
+        await this.writeInput(conn, signal, () => conn.keyEvent(keysym, true));
+      } catch (e) {
+        // A key-down that may have arrived is remembered, so its key-up repeats this keysym.
+        if (!(isControlError(e) && e.body.input === 'not_sent')) this.mapper.noteDown(stroke.code, keysym);
+        throw e;
+      }
+      this.mapper.noteDown(stroke.code, keysym);
+      return;
+    }
+    const keysym = this.mapper.upKeysym(stroke.code);
+    await this.writeInput(conn, signal, () => conn.keyEvent(keysym, false));
+    this.mapper.noteUp(stroke.code);
   }
 
   private async type(req: TypeRequest, signal: AbortSignal): Promise<TypeOutcome> {
     const conn = this.requireConn('not_sent');
     const chars = [...req.text];
+    // A Shift the caller holds stays held: the characters are not wrapped in a Shift of our own.
+    const policy = this.mapper.shiftHeld() ? 'server' : this.cfg.shift;
     for (let i = 0; i < chars.length; i++) {
-      if (signal.aborted) {
-        throw err('TIMEOUT', `typing was cancelled after ${i} of ${chars.length} characters`, {
-          cause: 'deadline', input: i === 0 ? 'not_sent' : 'sent', details: { charsSent: i },
-        });
-      }
-      for (const ev of charEvents(chars[i]!, this.cfg.shift, this.host.layout)) {
-        await this.writeInput(() => conn.keyEvent(ev.keysym, ev.down), i > 0);
+      if (signal.aborted) throw this.aborted(signal, i > 0, `typing was cancelled after ${i} of ${chars.length} characters`, { charsSent: i });
+      const events = charEvents(chars[i]!, policy, this.host.layout);
+      let shiftTried = false;
+      for (const [k, ev] of events.entries()) {
+        if (ev.keysym === XK_Shift_L && ev.down) shiftTried = true;
+        try {
+          await this.writeInput(conn, signal, () => conn.keyEvent(ev.keysym, ev.down), i > 0 || k > 0);
+        } catch (e) {
+          const ce = isControlError(e) ? e : this.mapError(e, 'type');
+          const maybeSent = ce.body.input !== 'not_sent' || k > 0;
+          const unreleased = shiftTried && maybeSent ? ['key ShiftLeft'] : [];
+          throw annotate(ce, {
+            ...(i > 0 || k > 0 ? { retryable: false } : {}),
+            details: { charsSent: i, ...(unreleased.length ? { unreleased } : {}), ...(ev.down && k < events.length - 1 && maybeSent ? { keysymPossiblyDown: ev.keysym } : {}) },
+          });
+        }
       }
       if (i < chars.length - 1 && req.interKeyDelayMs > 0) {
-        await this.host.clock.sleep(req.interKeyDelayMs).catch(() => {});
+        try {
+          await this.host.clock.sleep(req.interKeyDelayMs, signal);
+        } catch {
+          throw this.aborted(signal, true, `typing was cancelled after ${i + 1} of ${chars.length} characters`, { charsSent: i + 1 });
+        }
       }
     }
     return { chars: chars.length, delivery: 'sent', drainMs: 0 };
@@ -278,11 +318,12 @@ export class VncTargetBackend implements TargetBackend {
 
   /* ---- pointer ---------------------------------------------------------------------------- */
 
-  private async moveAbsolute(to: Point, _signal: AbortSignal): Promise<void> {
+  private async moveAbsolute(to: Point, signal: AbortSignal): Promise<void> {
     const conn = this.requireConn('not_sent');
     const x = Math.min(Math.max(0, Math.round(to.x)), Math.max(0, conn.width - 1));
     const y = Math.min(Math.max(0, Math.round(to.y)), Math.max(0, conn.height - 1));
-    await this.writeInput(() => conn.pointerEvent(this.mask, x, y));
+    const mask = this.mask;
+    await this.writeInput(conn, signal, () => conn.pointerEvent(mask, x, y));
     this.lastPos = { x, y };
   }
 
@@ -292,18 +333,29 @@ export class VncTargetBackend implements TargetBackend {
     const rp = this.reportedPosition();
     if (rp) return rp.at;
     throw err('POINTER_POSITION_UNKNOWN', 'the pointer position is not known on this connection, and a button or wheel event needs one', {
-      input: 'not_sent', next: [{ tool: 'desktop_mouse_move', args: {}, why: 'move to an explicit point (x, y) first' }],
+      target: this.host.target, input: 'not_sent', next: [{ tool: 'desktop_mouse_move', args: { target: this.host.target }, why: 'move to an explicit point (x, y) first' }],
     });
   }
 
-  private async button(b: PointerButton, down: boolean, _signal: AbortSignal): Promise<void> {
+  private async button(b: PointerButton, down: boolean, signal: AbortSignal): Promise<void> {
     const bit = BUTTON_BITS[b];
     if (bit === undefined) throw err('INVALID_ARGUMENT', `RFB has no ${b} button`, { cause: 'button_unsupported', input: 'not_sent' });
     const conn = this.requireConn('not_sent');
-    const pos = this.position();
-    const mask = down ? this.mask | bit : this.mask & ~bit;
-    await this.writeInput(() => conn.pointerEvent(mask, pos.x, pos.y));
+    if (down) {
+      const pos = this.position();
+      const mask = this.mask | bit;
+      await this.writeInput(conn, signal, () => conn.pointerEvent(mask, pos.x, pos.y));
+      this.mask = mask;
+      return;
+    }
+    // A release is our intent from here on: no later event carries the bit, so the first pointer
+    // event at a known position releases the button even when this one cannot be sent.
+    const mask = this.mask & ~bit;
     this.mask = mask;
+    const pos = this.lastPos ?? this.releasePos ?? this.reportedPosition()?.at ?? null;
+    if (!pos) this.position();                // throws POINTER_POSITION_UNKNOWN
+    await this.writeInput(conn, signal, () => conn.pointerEvent(mask, pos!.x, pos!.y));
+    if (mask === 0) this.releasePos = null;
   }
 
   private async scroll(by: Delta, signal: AbortSignal): Promise<void> {
@@ -317,9 +369,9 @@ export class VncTargetBackend implements TargetBackend {
     for (let i = 0; i < Math.abs(Math.round(by.dx)); i++) detents.push(by.dx > 0 ? SCROLL_RIGHT : SCROLL_LEFT);
     let sent = 0;
     for (const bit of detents) {
-      if (signal.aborted) throw err('TIMEOUT', `scrolling was cancelled after ${sent} detents`, { cause: 'deadline', input: sent ? 'sent' : 'not_sent' });
-      await this.writeInput(() => conn.pointerEvent(this.mask | bit, pos.x, pos.y), sent > 0);
-      await this.writeInput(() => conn.pointerEvent(this.mask, pos.x, pos.y), true);
+      if (signal.aborted) throw this.aborted(signal, sent > 0, `scrolling was cancelled after ${sent} detents`, { detentsSent: sent });
+      await this.writeInput(conn, signal, () => conn.pointerEvent(this.mask | bit, pos.x, pos.y), sent > 0);
+      await this.writeInput(conn, cleanupSignal(), () => conn.pointerEvent(this.mask, pos.x, pos.y), true);
       sent++;
     }
   }
@@ -332,7 +384,7 @@ export class VncTargetBackend implements TargetBackend {
 
   /* ---- clipboard -------------------------------------------------------------------------- */
 
-  private async writeClipboard(text: string, _signal: AbortSignal): Promise<void> {
+  private async writeClipboard(text: string, signal: AbortSignal): Promise<void> {
     let bytes: Uint8Array;
     try {
       bytes = latin1Encode(text);
@@ -343,7 +395,7 @@ export class VncTargetBackend implements TargetBackend {
       throw err('CLIPBOARD_TOO_LARGE', `the text is ${bytes.length} bytes; RFB cut text is capped at ${MAX_CUT_TEXT}`, { input: 'not_sent', details: { limit: MAX_CUT_TEXT } });
     }
     const conn = this.requireConn('not_sent');
-    await this.writeInput(() => conn.clientCutText(bytes));
+    await this.writeInput(conn, signal, () => conn.clientCutText(bytes));
   }
 
   /* ---- plumbing --------------------------------------------------------------------------- */
@@ -357,22 +409,37 @@ export class VncTargetBackend implements TargetBackend {
   }
 
   /**
-   * An input write. A failure before any byte of this call could have left is SESSION_LOST with
-   * input not_sent; a failure of the write itself is INPUT_STATE_UNKNOWN: never retried (§4.2).
+   * An input write on the connection the operation started on. A failure before any byte of this
+   * call could have left is SESSION_LOST (or the abort reason) with input not_sent; once earlier
+   * events of the call were written it is not retryable. A failure of the write itself is
+   * INPUT_STATE_UNKNOWN: never retried (§4.2).
    */
-  private async writeInput(write: () => Promise<void>, alreadySent = false): Promise<void> {
-    if (!this.conn || this.conn.isClosed) {
-      throw err('SESSION_LOST', 'the connection to the VNC server is closed', { input: alreadySent ? 'sent' : 'not_sent', details: { endpoint: this.endpoint } });
+  private async writeInput(conn: RfbConnection, signal: AbortSignal, write: () => Promise<void>, alreadySent = false): Promise<void> {
+    if (signal.aborted) throw this.aborted(signal, alreadySent, 'the call was cancelled before this input was sent');
+    if (conn.isClosed || this.conn !== conn) {
+      throw err('SESSION_LOST', 'the connection to the VNC server is closed', {
+        target: this.host.target, input: alreadySent ? 'sent' : 'not_sent', retryable: !alreadySent, details: { endpoint: this.endpoint },
+      });
     }
     try {
       await write();
     } catch (e) {
       throw err('INPUT_STATE_UNKNOWN', 'the connection failed while input was being written; it may or may not have arrived', {
-        cause: 'reset_after_send', input: 'unknown',
-        next: [{ tool: 'desktop_release_all', args: {} }, { tool: 'desktop_screenshot', args: {} }],
+        target: this.host.target, cause: 'reset_after_send', input: 'unknown',
+        next: [{ tool: 'desktop_release_all', args: { target: this.host.target } }, { tool: 'desktop_screenshot', args: { target: this.host.target } }],
         details: { endpoint: this.endpoint, message: e instanceof Error ? e.message : String(e) },
       });
     }
+  }
+
+  /** The error for an aborted signal: its reason when that is a ControlError, else TIMEOUT. */
+  private aborted(signal: AbortSignal, alreadySent: boolean, situation: string, details: Record<string, unknown> = {}): ControlError {
+    const reason: unknown = signal.reason;
+    const input = alreadySent ? 'sent' : 'not_sent';
+    if (isControlError(reason)) {
+      return annotate(reason, { input, ...(alreadySent ? { retryable: false } : {}), details });
+    }
+    return err('TIMEOUT', situation, { target: this.host.target, cause: 'deadline', input, retryable: !alreadySent, details });
   }
 
   private mapError(e: unknown, phase: string, signal?: AbortSignal): ControlError {
@@ -383,7 +450,7 @@ export class VncTargetBackend implements TargetBackend {
       const cause = e.cause_;
       switch (e.code) {
         case 'UNREACHABLE':
-          return err('UNREACHABLE', `the VNC server cannot be reached: ${e.message}`, { cause: cause ?? 'refused', details, next: [{ tool: 'desktop_status', args: {} }] });
+          return err('UNREACHABLE', `the VNC server cannot be reached: ${e.message}`, { cause: cause ?? 'refused', details, next: [{ tool: 'desktop_status', args: { target: this.host.target } }] });
         case 'AUTH_FAILED':
           return err('AUTH_FAILED', e.message, { cause: cause ?? 'bad_password', details, retryable: false });
         case 'PROTOCOL_ERROR':
@@ -403,7 +470,6 @@ export class VncTargetBackend implements TargetBackend {
       return timeoutFor(phase, details);
     }
     const message = e instanceof Error ? e.message : String(e);
-    if (e instanceof RfbError) return err('PROTOCOL_ERROR', message, { details });
     return err('INTERNAL', 'the server failed while talking to the VNC server', { details: { ...details, message: this.host.redactor.scrub(message) } });
   }
 
@@ -418,6 +484,20 @@ export class VncTargetBackend implements TargetBackend {
       try { (l as Listener<E>)(payload); } catch (e) { this.host.log.warn('backend event listener failed', { event, error: e }); }
     }
   }
+}
+
+/** A copy of a ControlError with fields replaced and details merged. */
+function annotate(e: ControlError, add: { input?: 'sent' | 'not_sent' | 'unknown'; retryable?: boolean; details?: Record<string, unknown> }): ControlError {
+  const b = e.body;
+  return withDefaults(err(b.code, b.situation, {
+    ...(b.cause !== undefined ? { cause: b.cause } : {}),
+    ...(b.target !== undefined ? { target: b.target } : {}),
+    ...(b.next !== undefined ? { next: b.next } : {}),
+    ...(b.retryAfterMs !== undefined ? { retryAfterMs: b.retryAfterMs } : {}),
+    retryable: add.retryable ?? b.retryable,
+    input: add.input ?? b.input,
+    details: { ...b.details, ...add.details },
+  }), {});
 }
 
 function timeoutFor(phase: string, details: Record<string, unknown>): ControlError {

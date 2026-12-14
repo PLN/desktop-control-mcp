@@ -5,6 +5,8 @@ import { abortError, RfbError } from './errors.js';
 
 const PAUSE_ABOVE = 8 * 1024 * 1024;
 const RESUME_BELOW = 1024 * 1024;
+/** How long a graceful close waits for the peer to close before the socket is destroyed. */
+const GRACEFUL_CLOSE_MS = 1000;
 
 export interface TcpConnectOptions {
   signal?: AbortSignal;
@@ -22,7 +24,7 @@ export class TcpStream implements ByteStream {
   private chunks: Buffer[] = [];
   private head = 0;                      // read offset into chunks[0]
   private buffered = 0;
-  private pending: { n: number; resolve: (b: Uint8Array) => void; reject: (e: Error) => void; cleanup: () => void } | null = null;
+  private pending: { out: Uint8Array; filled: number; resolve: (b: Uint8Array) => void; reject: (e: Error) => void; cleanup: () => void } | null = null;
   private endError: Error | null = null;
   private ended = false;
   private paused = false;
@@ -58,6 +60,8 @@ export class TcpStream implements ByteStream {
         if (settled) return;
         settled = true;
         cleanup();
+        // A late 'error' after destroy() must not become an uncaught exception.
+        socket.on('error', () => {});
         socket.destroy();
         reject(e);
       }
@@ -86,13 +90,20 @@ export class TcpStream implements ByteStream {
     if (this.buffered >= n) return Promise.resolve(this.take(n));
     if (this.ended) return Promise.reject(this.endError ?? closedError());
     if (signal?.aborted) return Promise.reject(abortError(signal));
+    // Everything buffered so far goes into the target now, and later chunks are copied into it as they
+    // arrive: a read larger than the backpressure threshold (a 2560x1440 Raw rectangle is 14.7 MiB)
+    // must not wait for the whole length to be buffered while the socket is paused.
+    const out = new Uint8Array(n);
+    const filled = this.buffered;
+    if (filled > 0) out.set(this.take(filled), 0);
     return new Promise((resolve, reject) => {
       const onAbort = () => {
         this.pending = null;
         reject(abortError(signal));
       };
       signal?.addEventListener('abort', onAbort, { once: true });
-      this.pending = { n, resolve, reject, cleanup: () => signal?.removeEventListener('abort', onAbort) };
+      this.pending = { out, filled, resolve, reject, cleanup: () => signal?.removeEventListener('abort', onAbort) };
+      this.resumeIfDrained();
     });
   }
 
@@ -106,24 +117,53 @@ export class TcpStream implements ByteStream {
     });
   }
 
-  close(): void {
+  /**
+   * graceful: flush what was written, send FIN and drain the peer's data until it closes, so the
+   * last input events (key-ups at shutdown) are not discarded by a TCP reset. A short timer destroys
+   * the socket when the peer does not close in time.
+   */
+  close(opts: { graceful?: boolean } = {}): void {
+    if (opts.graceful && !this.socket.destroyed) {
+      this.finish(null);
+      this.chunks = [];
+      this.buffered = 0;
+      this.head = 0;
+      this.socket.removeAllListeners('data');
+      this.socket.on('data', () => {});
+      this.socket.resume();
+      const timer = setTimeout(() => this.socket.destroy(), GRACEFUL_CLOSE_MS);
+      timer.unref();
+      this.socket.once('close', () => clearTimeout(timer));
+      this.socket.end();
+      return;
+    }
     this.socket.destroy();
     this.finish(null);
   }
 
   private onData(chunk: Buffer): void {
-    this.chunks.push(chunk);
-    this.buffered += chunk.length;
     this.bytesReceived += chunk.length;
+    const p = this.pending;
+    let rest = chunk;
+    if (p) {
+      const want = p.out.length - p.filled;
+      const n = Math.min(want, chunk.length);
+      p.out.set(chunk.subarray(0, n), p.filled);
+      p.filled += n;
+      rest = chunk.subarray(n);
+      if (p.filled === p.out.length) {
+        this.pending = null;
+        p.cleanup();
+        p.resolve(p.out);
+      }
+    }
+    if (rest.length === 0) return;
+    this.chunks.push(rest);
+    this.buffered += rest.length;
+    // Backpressure applies to surplus data only: bytes nobody is reading yet.
     if (this.buffered > PAUSE_ABOVE && !this.paused) {
       this.paused = true;
       this.socket.pause();
-    }
-    const p = this.pending;
-    if (p && this.buffered >= p.n) {
-      this.pending = null;
-      p.cleanup();
-      p.resolve(this.take(p.n));
     }
   }
 
@@ -146,11 +186,15 @@ export class TcpStream implements ByteStream {
       }
     }
     this.buffered -= n;
-    if (this.paused && this.buffered < RESUME_BELOW) {
+    this.resumeIfDrained();
+    return out;
+  }
+
+  private resumeIfDrained(): void {
+    if (this.paused && (this.buffered < RESUME_BELOW || this.pending)) {
       this.paused = false;
       this.socket.resume();
     }
-    return out;
   }
 
   private finish(error: Error | null): void {
@@ -158,7 +202,7 @@ export class TcpStream implements ByteStream {
     this.ended = true;
     this.endError = error;
     const p = this.pending;
-    if (p && this.buffered < p.n) {
+    if (p) {
       this.pending = null;
       p.cleanup();
       p.reject(error ?? closedError());

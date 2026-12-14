@@ -7,7 +7,8 @@ import type { Session } from '../../api/frontend.js';
 import type { Delta, Point, Size } from '../../api/geometry.js';
 import type { CalibrationReport, MoveOutcome, MoveRequest, NudgeRequest, PointerAdapter, PointerTrack } from '../../api/services.js';
 import { cleanupSignal } from '../clock.js';
-import { err, isControlError, withDefaults } from '../errors.js';
+import { err } from '../errors.js';
+import { notSent, partial, releaseFailed, unknownState } from '../keys/service.js';
 import type { InputGateImpl } from '../input-gate.js';
 import type { PointerConfig } from '../registry.js';
 import { clampToInnerMargin, clampToViewport } from './margin.js';
@@ -30,14 +31,28 @@ export interface PointerHost {
   size(): Size | null;
   generation(): number;
   epoch(): number;
+  /** Aborts when the connection this call runs on is lost (see KeyboardHost.live). */
+  live(): AbortSignal;
   /** Buttons whose release could not be written go to the reconnect cleanup record (§4.1). */
   unreleased(ids: readonly string[]): void;
+  /** These buttons are released by now: drop them from the reconnect cleanup record. */
+  cleared(ids: readonly string[]): void;
 }
 
 export class PointerAdapterImpl implements PointerAdapter {
   readonly trackState = new PointerTrackState();
+  /**
+   * Buttons whose release could not be sent although the backend no longer holds them in its button
+   * mask: the next pointer event at a known position carries the cleared mask and releases them.
+   */
+  private readonly owed = new Set<string>();
 
   constructor(private readonly host: PointerHost) {}
+
+  /** A release of this button could not be sent; the next pointer event releases it. */
+  noteReleaseOwed(id: string): void {
+    this.owed.add(id);
+  }
 
   async moveTo(req: MoveRequest, signal: AbortSignal): Promise<MoveOutcome> {
     const facet = this.facet();
@@ -49,8 +64,9 @@ export class PointerAdapterImpl implements PointerAdapter {
     }
     const size = this.viewport();
     const to = req.purpose === 'automated' ? clampToInnerMargin(req.to, size) : clampToViewport(req.to, size);
-    await this.sendAbsolute(facet, to, signal);
-    const notes = to.x !== req.to.x || to.y !== req.to.y ? [`clamped from (${req.to.x}, ${req.to.y})`] : [];
+    await this.sendAbsolute(facet, to, this.sig(signal));
+    // Notes never carry source pixels: the caller only knows image pixels of a frame.
+    const notes = to.x !== req.to.x || to.y !== req.to.y ? [req.purpose === 'automated' ? 'clamped to the inner margin of the screen' : 'clamped to the edge of the screen'] : [];
     return { path: 'native-absolute', position: to, confidence: 'commanded', uncertaintyPx: 0, notes };
   }
 
@@ -67,45 +83,103 @@ export class PointerAdapterImpl implements PointerAdapter {
         ...(switchable ? { next: [{ tool: 'desktop_pointer_mode', args: { target: this.host.target, mode: 'relative' } }] } : {}),
       });
     }
-    if (route === 'native-relative') return this.relativeCounts(facet, req.by, signal);
+    if (route === 'native-relative') return this.relativeCounts(facet, req.by, this.sig(signal));
 
     // synthesized-absolute
     const size = this.viewport();
     const base = synthesisBase(facet, this.trackState, this.host.generation(), this.host.epoch(), this.host.target);
     const wanted = applyDelta(base.pos, req.by);
     const to = req.purpose === 'automated' ? clampToInnerMargin(wanted, size) : clampToViewport(wanted, size);
-    await this.sendAbsolute(facet, to, signal);
-    const notes = [`synthesised as one absolute move from the ${base.source === 'reported' ? 'position the target reported' : 'last position this server commanded'} (${base.pos.x}, ${base.pos.y})`];
+    await this.sendAbsolute(facet, to, this.sig(signal));
+    const notes = [`synthesised as one absolute move from the ${base.source === 'reported' ? 'position the target reported' : 'last position this server commanded'}`];
     if (base.source === 'commanded') notes.push('a person may have moved the mouse since; without a reported position the server cannot know');
-    if (to.x !== wanted.x || to.y !== wanted.y) notes.push(`clamped from (${wanted.x}, ${wanted.y})`);
+    if (to.x !== wanted.x || to.y !== wanted.y) notes.push(req.purpose === 'automated' ? 'clamped to the inner margin of the screen' : 'clamped to the edge of the screen');
     return { path: 'synthesized-absolute', position: to, confidence: 'commanded', uncertaintyPx: 0, notes };
   }
 
+  /** A held press (down) or its release (up), owned by the session (§4.2). */
   async button(button: PointerButton, down: boolean, signal: AbortSignal, session?: Session): Promise<void> {
     const facet = this.facet();
-    if (!facet.buttons.includes(button)) {
-      throw err('INVALID_ARGUMENT', `this target's pointer has no ${button} button (buttons: ${facet.buttons.join(', ')})`, {
-        target: this.host.target, cause: 'button_unsupported', input: 'not_sent',
-      });
+    this.checkButton(facet, button);
+    const id = `button ${button}`;
+    try {
+      await facet.button(button, down, this.sig(signal));
+    } catch (e) {
+      if (down && !notSent(e)) {
+        // The press may have arrived: whatever happens next, it is released on reconnect.
+        this.host.unreleased([id]);
+        throw partial(e, true, 'unknown');
+      }
+      throw e;
     }
-    await facet.button(button, down, signal);
     this.host.gate.noteInput('pointer');
-    if (session) this.host.gate.noteHeld(`button ${button}`, session, down);
+    if (down) this.owed.delete(id);
+    if (session) this.host.gate.noteHeld(id, session, down);
+  }
+
+  /**
+   * Press and release count times where the pointer is. Once a press may have arrived the call is
+   * never reported as not sent, and a release that cannot be written is recorded for cleanup and
+   * reported as INPUT_STATE_UNKNOWN (§4.2, §5.9).
+   */
+  async click(button: PointerButton, count: number, signal: AbortSignal): Promise<void> {
+    const facet = this.facet();
+    this.checkButton(facet, button);
+    const id = `button ${button}`;
+    const live = this.host.live();
+    const sig = AbortSignal.any([signal, live]);
+    let delivered = false;
+    for (let i = 0; i < count; i++) {
+      if (i > 0) {
+        try {
+          await this.host.clock.sleep(DOUBLE_CLICK_GAP_MS, sig);
+        } catch (e) {
+          throw partial(e, delivered);
+        }
+      }
+      let failure: unknown = null;
+      try {
+        await facet.button(button, true, sig);
+      } catch (e) {
+        if (notSent(e)) throw partial(e, delivered);
+        failure = e;
+      }
+      delivered = true;
+      this.host.gate.noteInput('pointer');
+      if (!failure) {
+        try {
+          await this.host.clock.sleep(CLICK_HOLD_MS, sig);
+        } catch (e) {
+          failure = e;
+        }
+      }
+      await this.releaseButton(facet, button, live);
+      if (failure) throw partial(failure, true);
+    }
+    this.owed.delete(id);
   }
 
   async scroll(by: Delta, signal: AbortSignal): Promise<void> {
+    const facet = this.facet();
+    this.checkScroll(by);
+    await facet.scroll(by, this.sig(signal));
+    this.host.gate.noteInput('pointer');
+  }
+
+  /** Refuses a wheel movement this target cannot make, before anything (a move first) is sent. */
+  checkScroll(by: Delta): void {
     const facet = this.facet();
     if (by.dx !== 0 && facet.scrollAxes === 'vertical') {
       throw err('INVALID_ARGUMENT', 'this target scrolls vertically only', {
         target: this.host.target, cause: 'horizontal_scroll_unsupported', input: 'not_sent',
       });
     }
-    await facet.scroll(by, signal);
-    this.host.gate.noteInput('pointer');
   }
 
   async releaseAll(_signal: AbortSignal): Promise<readonly string[]> {
-    return this.host.gate.releaseNow((h) => h.id.startsWith('button '), 'desktop_release_all');
+    const r = await this.host.gate.releaseNow((h) => h.id.startsWith('button '), 'desktop_release_all');
+    if (r.failed.length || r.recorded.length) throw releaseFailed(this.host.target, r.released, r.failed, r.recorded);
+    return r.released;
   }
 
   /** Press at `from`, move to `to` in steps of at most 64 px, release in a finally block (§5.9). */
@@ -116,41 +190,36 @@ export class PointerAdapterImpl implements PointerAdapter {
         target: this.host.target, cause: 'translation_unavailable', input: 'not_sent',
       });
     }
-    if (!facet.buttons.includes(button)) {
-      throw err('INVALID_ARGUMENT', `this target's pointer has no ${button} button`, { target: this.host.target, cause: 'button_unsupported', input: 'not_sent' });
-    }
-    const start = await this.moveTo({ to: from, purpose: 'user' }, signal);
+    this.checkButton(facet, button);
+    const live = this.host.live();
+    const sig = AbortSignal.any([signal, live]);
+    const start = await this.moveTo({ to: from, purpose: 'user' }, sig);
     const size = this.viewport();
     const end = clampToViewport(to, size);
     let pressed = false;
     let failure: unknown = null;
     try {
-      await facet.button(button, true, signal);
+      try {
+        await facet.button(button, true, sig);
+      } catch (e) {
+        if (!notSent(e)) pressed = true;
+        throw e;
+      }
       pressed = true;
       this.host.gate.noteInput('pointer');
       const a = start.position!;
       const steps = Math.max(1, Math.ceil(Math.hypot(end.x - a.x, end.y - a.y) / DRAG_STEP_PX));
       for (let i = 1; i <= steps; i++) {
         const p = { x: Math.round(a.x + ((end.x - a.x) * i) / steps), y: Math.round(a.y + ((end.y - a.y) * i) / steps) };
-        await this.sendAbsolute(facet, p, signal);
+        await this.sendAbsolute(facet, p, sig);
       }
     } catch (e) {
       failure = e;
-    } finally {
-      if (pressed) {
-        try {
-          await facet.button(button, false, cleanupSignal());
-        } catch {
-          this.host.unreleased([`button ${button}`]);
-          throw err('INPUT_STATE_UNKNOWN', `the ${button} button could not be released after the drag; it may still be held on the target`, {
-            target: this.host.target, cause: 'reset_after_send', input: 'unknown',
-            next: [{ tool: 'desktop_release_all', args: { target: this.host.target } }, { tool: 'desktop_screenshot', args: { target: this.host.target } }],
-          });
-        }
-      }
     }
-    if (failure) throw isControlError(failure) ? withDefaults(failure, { input: pressed ? 'sent' : 'unknown' }) : failure;
-    return { path: 'native-absolute', position: end, confidence: 'commanded', uncertaintyPx: 0, notes: [`pressed at (${start.position!.x}, ${start.position!.y})`] };
+    if (pressed) await this.releaseButton(facet, button, live);
+    // The move to the start point was sent in any case.
+    if (failure) throw partial(failure, true);
+    return { path: 'native-absolute', position: end, confidence: 'commanded', uncertaintyPx: 0, notes: [] };
   }
 
   async locate(_signal: AbortSignal): Promise<MoveOutcome> {
@@ -187,6 +256,40 @@ export class PointerAdapterImpl implements PointerAdapter {
     await facet.moveAbsolute(to, signal);
     this.host.gate.noteInput('pointer');
     this.trackState.commanded(to, this.host.clock.now(), this.host.generation(), this.host.epoch(), reportedSeq);
+    if (this.owed.size) {
+      // This event carried a mask without the owed buttons: they are released now.
+      const ids = [...this.owed];
+      this.owed.clear();
+      for (const id of ids) this.host.gate.dropHold(id);
+      this.host.cleared(ids);
+    }
+  }
+
+  /** The release of a press this call made; on a lost connection it is recorded, not sent. */
+  private async releaseButton(facet: PointerFacet, button: PointerButton, live: AbortSignal): Promise<void> {
+    const id = `button ${button}`;
+    if (!live.aborted) {
+      try {
+        await facet.button(button, false, cleanupSignal());
+        return;
+      } catch {
+        this.owed.add(id);
+      }
+    }
+    this.host.unreleased([id]);
+    throw unknownState(this.host.target, `the ${button} button could not be released; it may still be held on the target`, [id]);
+  }
+
+  private checkButton(facet: PointerFacet, button: PointerButton): void {
+    if (!facet.buttons.includes(button)) {
+      throw err('INVALID_ARGUMENT', `this target's pointer has no ${button} button (buttons: ${facet.buttons.join(', ')})`, {
+        target: this.host.target, cause: 'button_unsupported', input: 'not_sent',
+      });
+    }
+  }
+
+  private sig(signal: AbortSignal): AbortSignal {
+    return AbortSignal.any([signal, this.host.live()]);
   }
 
   /** Raw device counts chunked to maxDelta, paced at minIntervalMs. No gain conversion. */

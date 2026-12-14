@@ -9,6 +9,7 @@ import type {
 import type { TargetStatus } from '../api/services.js';
 import { checkGates, isListed, satisfiesAll } from './arm.js';
 import { err, formatError, toControlError, withDefaults } from './errors.js';
+import { scrubValue } from './redact.js';
 import type { Registry } from './registry.js';
 import { SessionImpl } from './session.js';
 import { busyLocked } from './target-lock.js';
@@ -35,6 +36,9 @@ export class ToolRouterImpl implements ToolRouter {
   private readonly byName = new Map<string, ToolDefinition>();
   private readonly sessions = new Map<string, SessionImpl>();
   private readonly fleetHandle: FleetHandle;
+  private closing = false;
+  private readonly shutdownCtl = new AbortController();
+  private inFlight = 0;
 
   constructor(private readonly o: RouterOptions) {
     this.fleet = {
@@ -81,28 +85,31 @@ export class ToolRouterImpl implements ToolRouter {
   async callTool(session: Session, name: string, args: unknown, signal: AbortSignal): Promise<ToolResult> {
     const started = this.o.clock.now();
     const tool = this.byName.get(name);
-    let targetName: string | undefined;
-    let sendsInput = false;
+    let runtime: TargetRuntimeImpl | null = null;
+    // Known before the arguments are parsed: a call refused for its arguments sent nothing.
+    let sendsInput = tool?.gates.includes('input') ?? false;
     let entered = false;
+    this.inFlight++;
     try {
-      if (!tool || !isListed(tool, this.fleet, session)) {
-        throw err('INVALID_ARGUMENT', `there is no tool "${name}" in this session`, { cause: 'unknown_tool', next: [{ tool: 'desktop_targets', args: {} }] });
+      if (this.closing) throw err('SESSION_LOST', 'the server is shutting down', { input: 'not_sent', retryable: false });
+      if (!tool) {
+        throw err('INVALID_ARGUMENT', `there is no tool "${name}"`, { cause: 'unknown_tool', next: [{ tool: 'desktop_targets', args: {} }] });
       }
+      if (tool.scope === 'fleet' && !isListed(tool, this.fleet, session)) this.refuseUnlisted(tool, session);
       const parsed = tool.input.parse(args ?? {}, '') as Record<string, unknown>;
-      let runtime: TargetRuntimeImpl | null = null;
       if (tool.scope === 'target') {
         runtime = this.resolveTarget(parsed.target);
-        targetName = runtime.name;
         sendsInput = tool.sendsInput(parsed);
         if (!satisfiesAll(tool.needs, runtime.capabilities, this.fleet.ocr.available)) {
           throw err('CAPABILITY_UNAVAILABLE', `${tool.name} does not work on this target (it needs ${describeNeeds(tool)})`, { target: runtime.name, cause: 'no_facet', input: sendsInput ? 'not_sent' : undefined });
         }
+        // A tool hidden from this session by its ceiling is refused here, as DISARMED/session_ceiling.
         checkGates(runtime.name, runtime.entry.arm, session, tool.gates, tool.argGates?.(parsed) ?? [], parsed);
         runtime.gate.touch(session.id);
       }
       const timeoutMs = tool.timeoutMs?.(parsed, runtime) ?? this.o.defaultTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
-      const callSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-      const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, signal: callSignal, log: this.o.log };
+      // The call ends at its deadline, when the client cancels, when its session closes, or at shutdown.
+      const callSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs), this.shutdownCtl.signal, ...(session.signal ? [session.signal] : [])]);
       let result: ToolResult;
       if (runtime && sendsInput) {
         // §4.2: TargetLock first, connectivity next (outside the gate), then the queue.
@@ -110,23 +117,46 @@ export class ToolRouterImpl implements ToolRouter {
         if (holder) throw busyLocked(runtime.name, holder.name, this.o.clock.now() - holder.since);
         const release = await runtime.acquire(callSignal);
         try {
-          result = await runtime.gate.run(session, tool.name, () => { entered = true; return tool.run(parsed, call); }, callSignal);
+          // Input is bound to the connection it was admitted on: a lost connection cancels it.
+          const opSignal = AbortSignal.any([callSignal, runtime.live()]);
+          const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, signal: opSignal, log: this.o.log };
+          result = await runtime.gate.run(session, tool.name, () => { entered = true; return tool.run(parsed, call); }, opSignal);
         } finally {
           release();
         }
       } else {
+        const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, signal: callSignal, log: this.o.log };
         result = await tool.run(parsed, call);
       }
-      this.logCall(session, tool.name, targetName, started, 'ok');
+      this.logCall(session, tool.name, runtime?.name, started, 'ok');
       return this.scrubResult(result);
     } catch (e) {
       let ce = toControlError(e, this.o.redactor);
       if (sendsInput) ce = withDefaults(ce, { input: entered ? 'unknown' : 'not_sent' });
-      if (targetName) ce = withDefaults(ce, { target: targetName });
-      const body = this.scrubBody(this.filterNext(ce.body, session));
-      this.logCall(session, name, targetName, started, 'error', body);
+      if (runtime) ce = withDefaults(ce, { target: runtime.name });
+      const body = scrubValue(this.filterNext(ce.body, session), this.o.redactor);
+      this.logCall(session, name, runtime?.name, started, 'error', body);
       return { text: formatError(body), structured: { error: body }, isError: true };
+    } finally {
+      this.inFlight--;
     }
+  }
+
+  /** Shutdown: no new calls; the ones in flight are aborted (their own cleanup still runs). */
+  beginShutdown(): void {
+    if (this.closing) return;
+    this.closing = true;
+    this.shutdownCtl.abort(err('SESSION_LOST', 'the server is shutting down', { retryable: false }));
+    this.o.log.info('router: admitting no more calls', { inFlight: this.inFlight });
+  }
+
+  /** A fleet tool this session does not list: refused with the reason, not as unknown. */
+  private refuseUnlisted(tool: ToolDefinition, session: Session): never {
+    const gate = tool.gates.find((g) => !session.ceiling.has(g));
+    if (gate) {
+      throw err('DISARMED', `${gate} is not armed for this session`, { cause: 'session_ceiling', input: 'not_sent', details: { gate } });
+    }
+    throw err('CAPABILITY_UNAVAILABLE', `no target can serve ${tool.name} (it needs ${describeNeeds(tool)})`, { cause: 'no_facet', input: 'not_sent' });
   }
 
   listPrompts(_session: Session): readonly PromptDescriptor[] {
@@ -160,23 +190,38 @@ export class ToolRouterImpl implements ToolRouter {
     return Promise.all(list.map((rt) => rt.status(session, signal)));
   }
 
-  /** §12.1 rule 4: `next` names only a step this session can take. */
+  /**
+   * §12.1 rule 4: `next` names only a step this session can take, on the target it is about. A
+   * target-scoped step carries that target, and is checked against that target's capabilities and
+   * this session's armed gates there, not against the fleet as a whole.
+   */
   private filterNext(body: ErrorBody, session: Session): ErrorBody {
     if (!body.next) return body;
-    const listed = new Set(this.listTools(session).map((t) => t.name));
-    const next = body.next.filter((n) => listed.has(n.tool));
+    const next: NonNullable<ErrorBody['next']> = [];
+    for (const n of body.next) {
+      const tool = this.byName.get(n.tool);
+      if (!tool) continue;
+      const named = typeof n.args.target === 'string' ? n.args.target : body.target;
+      if (tool.scope === 'fleet') {
+        if (!isListed(tool, this.fleet, session)) continue;
+        const takesTarget = Boolean((tool.input.jsonSchema.properties as Record<string, unknown> | undefined)?.target);
+        next.push(takesTarget && named !== undefined ? { ...n, args: { ...n.args, target: named } } : n);
+        continue;
+      }
+      const rt = this.o.runtimes.get(named ?? this.fleet.defaultTarget);
+      if (!rt) continue;
+      if (!satisfiesAll(tool.needs, rt.capabilities, this.fleet.ocr.available)) continue;
+      if (!tool.gates.every((g) => rt.armed(g, session))) continue;
+      next.push({ ...n, args: { ...n.args, target: rt.name } });
+    }
     const out = { ...body };
     if (next.length) out.next = next; else delete out.next;
     return out;
   }
 
-  private scrubBody(body: ErrorBody): ErrorBody {
-    return JSON.parse(this.o.redactor.scrub(JSON.stringify(body))) as ErrorBody;
-  }
-
   private scrubResult(r: ToolResult): ToolResult {
     const out: ToolResult = { ...r, text: this.o.redactor.scrub(r.text) };
-    if (r.structured) out.structured = JSON.parse(this.o.redactor.scrub(JSON.stringify(r.structured))) as Record<string, unknown>;
+    if (r.structured) out.structured = scrubValue(r.structured, this.o.redactor);
     return out;
   }
 

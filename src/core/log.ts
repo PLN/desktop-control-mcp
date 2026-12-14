@@ -1,5 +1,6 @@
 // Logger: one JSON line (or one text line) per event on stderr, scrubbed through the redactor (§11.3).
 import type { Logger, Redactor } from '../api/common.js';
+import { scrubValue } from './redact.js';
 
 const LEVELS = { debug: 10, info: 20, warn: 30, error: 40 } as const;
 type Level = keyof typeof LEVELS;
@@ -19,15 +20,18 @@ export function createLogger(opts: LoggerOptions = {}): Logger & { child(base: R
   const base = opts.base ?? {};
   const emit = (level: Level, msg: string, fields?: Record<string, unknown>) => {
     if (LEVELS[level] < min) return;
+    // Values are scrubbed before they are serialised, never the serialised line (see scrubValue).
+    const r = opts.redactor;
+    const clean = <T>(v: T): T => (r ? scrubValue(v, r) : v);
     let line: string;
     if (json) {
-      line = JSON.stringify({ time: new Date().toISOString(), level, msg, ...base, ...fields }, replacer);
+      line = JSON.stringify(clean({ time: new Date().toISOString(), level, msg, ...base, ...fields }), replacer);
     } else {
-      const extra = { ...base, ...fields };
+      const extra = clean({ ...base, ...fields });
       const tail = Object.keys(extra).length ? ' ' + JSON.stringify(extra, replacer) : '';
-      line = `${new Date().toISOString()} ${level.toUpperCase()} ${msg}${tail}`;
+      line = `${new Date().toISOString()} ${level.toUpperCase()} ${clean(msg)}${tail}`;
     }
-    write(opts.redactor ? opts.redactor.scrub(line) : line);
+    write(line);
   };
   const logger = {
     debug: (m: string, f?: Record<string, unknown>) => emit('debug', m, f),

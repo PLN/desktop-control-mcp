@@ -1,0 +1,116 @@
+// Unit regressions from review: redaction of awkward secrets, frame store eviction, the key table's
+// irregular keysyms, strict JSON escapes, plugin API versions, and the InputGate's admission rules.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { BackendPlugin } from '../../src/api/backend.js';
+import type { FrameRecord } from '../../src/api/services.js';
+import type { Session } from '../../src/api/frontend.js';
+import { vncBackend } from '../../src/backends/vnc/index.js';
+import { KeyStrokeMapper } from '../../src/backends/vnc/keysym.js';
+import { buildCore } from '../../src/compose.js';
+import { systemClock } from '../../src/core/clock.js';
+import { ConfigError } from '../../src/core/errors.js';
+import { FrameStore } from '../../src/core/frames/frame-store.js';
+import { InputGateImpl } from '../../src/core/input-gate.js';
+import { JsonError, parseJsonStrict } from '../../src/core/json-strict.js';
+import { KEY_TABLE } from '../../src/core/keys/tables.js';
+import { createLogger, silentLogger } from '../../src/core/log.js';
+import { ProcessRedactor, scrubValue } from '../../src/core/redact.js';
+import { TargetLockImpl } from '../../src/core/target-lock.js';
+
+test('scrubValue: secrets with a backslash (also trailing) or a quote are redacted, and the result still serialises', () => {
+  const r = new ProcessRedactor();
+  const secrets = ['tr41l\\', 'q"uote_pw', 'mid\\dle_pw'];
+  for (const s of secrets) r.add(s);
+  const value = { situation: `bad ${secrets[0]} here`, details: { a: secrets[1], list: [`x${secrets[2]}y`], [secrets[1]!]: 1 } };
+  const clean = scrubValue(value, r);
+  const text = JSON.stringify(clean);
+  JSON.parse(text);
+  for (const s of secrets) assert.ok(!text.includes(s) && !text.includes(JSON.stringify(s).slice(1, -1)), `leaked ${s}: ${text}`);
+});
+
+test('the JSON logger scrubs values before serialising: valid lines, no secret in any form', () => {
+  const r = new ProcessRedactor();
+  const secret = 'pw"with\\end\\';
+  r.add(secret);
+  const lines: string[] = [];
+  const log = createLogger({ redactor: r, write: (l) => lines.push(l) });
+  log.info(`login ${secret}`, { password: secret, nested: { e: new Error(`failed: ${secret}`) } });
+  const parsed = JSON.parse(lines[0]!) as Record<string, unknown>;
+  assert.ok(!lines[0]!.includes('with\\\\end'), lines[0]);
+  assert.ok(!JSON.stringify(parsed).includes('with\\\\end'));
+  assert.match(String(parsed.msg), /\[redacted\]/);
+});
+
+const rec = (id: string, requestSeq: number, kind: FrameRecord['kind'] = 'view'): FrameRecord => ({
+  id, session: 's', target: 't', generation: 1, epoch: 1, layoutRev: 0, display: 'all',
+  source: { x: 0, y: 0, width: 10, height: 10 }, image: { width: 10, height: 10 }, kind, requestSeq, createdAt: 0,
+});
+
+test('FrameStore: evicting the default picks the retained view with the highest request sequence', () => {
+  const store = new FrameStore(3);
+  store.add(rec('f_d', 9));                // completed first, requested last: the default
+  store.add(rec('f_a', 2));
+  store.add(rec('f_b', 3));
+  assert.equal(store.defaultFrame('s')?.id, 'f_d');
+  store.add(rec('f_r', 4, 'region'));      // evicts f_d
+  assert.equal(store.defaultFrame('s')?.id, 'f_b', 'not null, and not merely the newest record');
+});
+
+test('key table: the irregular keysyms are pinned', () => {
+  const pins: Record<string, number> = {
+    F13: 0xffca, F14: 0xffcb, F15: 0xffcc, PrintScreen: 0xff61, Pause: 0xff13,
+    ShiftRight: 0xffe2, ControlRight: 0xffe4, AltRight: 0xffea, MetaLeft: 0xffeb, MetaRight: 0xffec,
+    NumpadEnter: 0xff8d, Tab: 0xff09,
+  };
+  for (const [code, keysym] of Object.entries(pins)) {
+    assert.equal(KEY_TABLE.get(code as never)?.keysym, keysym, code);
+  }
+  // Shift+Tab sends ISO_Left_Tab (0xfe20), as X11 does; whether TightVNC acts on it is spike V14.
+  assert.equal(KEY_TABLE.get('Tab')?.shifted, 0xfe20);
+});
+
+test('KeyStrokeMapper: a key-up repeats the keysym of its key-down even after the modifier went up', () => {
+  const m = new KeyStrokeMapper();
+  m.noteDown('ShiftLeft', m.downKeysym('ShiftLeft'));
+  const sym = m.downKeysym('Digit1');
+  m.noteDown('Digit1', sym);
+  assert.equal(sym, 0x21);
+  m.noteUp('ShiftLeft');
+  assert.equal(m.upKeysym('Digit1'), 0x21);
+});
+
+test('strict JSON: an invalid escape is a JsonError with a position, not a SyntaxError', () => {
+  assert.throws(() => parseJsonStrict('{"a": "x\\qy"}'), (e: unknown) => e instanceof JsonError && /invalid escape/.test((e as Error).message));
+});
+
+test('a plugin of another API version is refused at startup with a ConfigError', () => {
+  const v2 = { ...vncBackend, apiVersion: 2 } as unknown as BackendPlugin<unknown>;
+  assert.throws(() => buildCore({ env: { DCM_TARGETS: '{"targets":{}}' }, backends: [v2] }), (e: unknown) => e instanceof ConfigError && /API version 2/.test((e as Error).message));
+});
+
+const session = (id: string): Session => ({ id, transport: 'test', ceiling: new Set(['input']), close() {} });
+function gate() {
+  return new InputGateImpl({
+    target: 't', clock: systemClock, log: silentLogger, lock: new TargetLockImpl('t', systemClock),
+    queueWaitMs: 15_000, heldMaxMs: 60_000, generation: () => 1,
+    release: async (ids) => ({ released: [...ids], recorded: [], failed: [] }),
+  });
+}
+
+test('InputGate: an already aborted call is refused at once, idle or busy, and never runs', async () => {
+  const g = gate();
+  const ac = new AbortController();
+  ac.abort();
+  let ran = false;
+  await assert.rejects(g.run(session('a'), 'idle', async () => { ran = true; }, ac.signal), (e: { body?: { input?: string } }) => e.body?.input === 'not_sent');
+  let unblock!: () => void;
+  const busy = g.run(session('b'), 'busy', () => new Promise<void>((r) => { unblock = r; }), new AbortController().signal);
+  const t0 = Date.now();
+  await assert.rejects(g.run(session('a'), 'queued', async () => { ran = true; }, ac.signal));
+  assert.ok(Date.now() - t0 < 100, 'not after the 15 s queue deadline');
+  unblock();
+  await busy;
+  assert.equal(ran, false);
+  g.close();
+});

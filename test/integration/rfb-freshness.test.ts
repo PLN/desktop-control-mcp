@@ -60,6 +60,30 @@ test('delayed pre-action update: a refreshed capture does not complete on an upd
   } finally { c.close(); await m.close(); }
 });
 
+test('a held pre-action incremental answer released just before the refresh answer is never taken as refreshed', async () => {
+  const m = await MockRfbServer.start({ width: 64, height: 48 });
+  m.paint({ x: 0, y: 0, width: 64, height: 48 }, [0, 0, 0]);
+  const c = await openConn(m);
+  try {
+    await c.capture({ maxAgeMs: 0 });
+    await sleep(5);
+    await c.capture({ maxAgeMs: 1 });                                      // warm: an incremental request is outstanding
+    await m.waitFor((ms) => ms.some((x) => x.type === 'fbur' && x.incremental));
+    m.holdIncremental = true;
+    m.paint({ x: 0, y: 0, width: 64, height: 48 }, [200, 0, 0]);          // the pre-action screen, its answer held
+    for (let i = 0; i < 100 && m.heldCount() === 0; i++) await sleep(5);
+    assert.equal(m.heldCount(), 1);
+    await c.pointerEvent(0, 5, 5);                                         // the action
+    m.paint({ x: 0, y: 0, width: 64, height: 48 }, [0, 200, 0]);          // the screen after it
+    await sleep(50);                                                       // settle
+    // The mock writes the held red answer first, then the answer to the refresh request: both
+    // arrive after the refresh request was written.
+    const f = await c.capture({ maxAgeMs: 0 });
+    assert.equal(f.freshness, 'refreshed');
+    assert.deepEqual(rgb(f.data, 64, 63, 47), [0, 200, 0], 'never the pre-action red');
+  } finally { c.close(); await m.close(); }
+});
+
 test('stalled first frame: TIMEOUT/first_frame, never a blank picture', async () => {
   const m = await MockRfbServer.start({ width: 64, height: 48 });
   m.ignoreFull = true;
@@ -90,7 +114,9 @@ test('metadata-only updates: seq does not move and best-effort does not count th
     const f = await p;
     assert.equal(f.freshness, 'best-effort');
     assert.equal(c.seq, seq, 'seq does not move');
-    assert.ok(Date.now() - t0 >= 15 + 55, 'returned by the quiet window, not on a metadata update');
+    // The quiet window is paused during metadata updates, not started over: it ends 60 ms of quiet
+    // after the capture began, well after the updates at about 15 ms.
+    assert.ok(Date.now() - t0 >= 55, 'returned by the quiet window, not on a metadata update');
     assert.deepEqual(c.pointerPosition && { x: c.pointerPosition.x, y: c.pointerPosition.y }, { x: 3, y: 4 });
   } finally { c.close(); await m.close(); }
 });

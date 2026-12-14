@@ -18,6 +18,8 @@ export interface PipelineHost {
   screen(): ScreenFacet | undefined;
   /** Connects if needed and holds the session open until the returned release is called. */
   acquire(signal: AbortSignal): Promise<() => void>;
+  /** Runs a read, and runs it once more when it failed on a lost connection (§4.2). */
+  retryRead<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T>;
   generation(): number;
   /** The framebuffer epoch the runtime last saw (resize events and captured frames). */
   epoch(): number;
@@ -44,13 +46,37 @@ export class FramePipelineImpl implements FramePipeline {
 
   async shot(session: Session, req: ShotRequest, signal: AbortSignal): Promise<Shot> {
     const requestSeq = this.store.nextRequestSeq(session.id);
+    return this.host.retryRead(signal, () => this.shotOnce(session, req, requestSeq, signal));
+  }
+
+  /**
+   * Captures and remembers what the frame belongs to in one step: the connection generation and the
+   * layout revision are read when the pixels arrive, and checked again before the record is published.
+   */
+  private async captureTagged(screen: ScreenFacet, req: CaptureRequest, signal: AbortSignal): Promise<{ frame: RawFrame; generation: number; layoutRev: number }> {
+    const frame = await screen.capture(req, signal);
+    const tag = { frame, generation: this.host.generation(), layoutRev: this.host.layoutRev() };
+    this.host.noteEpoch(frame.epoch);
+    return tag;
+  }
+
+  private publish(record: FrameRecord): void {
+    const t = this.host.target;
+    if (record.generation !== this.host.generation()) {
+      throw err('SESSION_LOST', 'the connection was replaced while the screenshot was being prepared', { target: t, cause: 'reconnected', retryable: true });
+    }
+    if (record.epoch !== this.host.epoch()) throw stale(t, 'resized', 'the screen was resized while the screenshot was being prepared');
+    if (record.layoutRev !== this.host.layoutRev()) throw stale(t, 'layout_changed', 'the display layout changed while the screenshot was being prepared');
+    this.store.add(record);
+  }
+
+  private async shotOnce(session: Session, req: ShotRequest, requestSeq: number, signal: AbortSignal): Promise<Shot> {
     const release = await this.host.acquire(signal);
     try {
       const screen = this.requireScreen();
       const regionSrc = req.region ? this.rectToSource(session, req.region, req.frameId) : null;
       const display = this.pickDisplay(req.display);
-      const frame = await screen.capture(this.captureRequest(req, regionSrc?.source ?? display.rect), signal);
-      this.host.noteEpoch(frame.epoch);
+      const { frame, generation, layoutRev } = await this.captureTagged(screen, this.captureRequest(req, regionSrc?.source ?? display.rect), signal);
       if (regionSrc && regionSrc.record.epoch !== frame.epoch) {
         throw stale(this.host.target, 'resized', 'the screen was resized since the frame the region refers to');
       }
@@ -65,11 +91,11 @@ export class FramePipelineImpl implements FramePipeline {
       const data = await encodeImage(frame, source, size, format, quality, this.host.limitInputPixels);
       const record: FrameRecord = {
         id: newFrameId(), session: session.id, target: this.host.target,
-        generation: this.host.generation(), epoch: frame.epoch, layoutRev: this.host.layoutRev(),
+        generation, epoch: frame.epoch, layoutRev,
         display: regionSrc ? regionSrc.record.display : display.name, source, image: size,
         kind: regionSrc ? 'region' : 'view', requestSeq, createdAt: this.host.clock.now(),
       };
-      this.store.add(record);
+      this.publish(record);
       const blank = isBlankRect(frame, source);
       return {
         record,
@@ -84,13 +110,16 @@ export class FramePipelineImpl implements FramePipeline {
 
   async pixels(session: Session, req: ShotRequest, signal: AbortSignal): Promise<{ image: RawImage; record: FrameRecord }> {
     const requestSeq = this.store.nextRequestSeq(session.id);
+    return this.host.retryRead(signal, () => this.pixelsOnce(session, req, requestSeq, signal));
+  }
+
+  private async pixelsOnce(session: Session, req: ShotRequest, requestSeq: number, signal: AbortSignal): Promise<{ image: RawImage; record: FrameRecord }> {
     const release = await this.host.acquire(signal);
     try {
       const screen = this.requireScreen();
       const regionSrc = req.region ? this.rectToSource(session, req.region, req.frameId) : null;
       const display = this.pickDisplay(req.display);
-      const frame = await screen.capture(this.captureRequest(req, regionSrc?.source ?? display.rect), signal);
-      this.host.noteEpoch(frame.epoch);
+      const { frame, generation, layoutRev } = await this.captureTagged(screen, this.captureRequest(req, regionSrc?.source ?? display.rect), signal);
       const full = { x: 0, y: 0, width: frame.width, height: frame.height };
       const source = clip(regionSrc?.source ?? display.rect ?? full, full) ?? full;
       const data = new Uint8Array(source.width * source.height * 4);
@@ -100,11 +129,11 @@ export class FramePipelineImpl implements FramePipeline {
       }
       const record: FrameRecord = {
         id: newFrameId(), session: session.id, target: this.host.target,
-        generation: this.host.generation(), epoch: frame.epoch, layoutRev: this.host.layoutRev(),
+        generation, epoch: frame.epoch, layoutRev,
         display: regionSrc ? regionSrc.record.display : display.name, source,
         image: { width: source.width, height: source.height }, kind: 'ocr', requestSeq, createdAt: this.host.clock.now(),
       };
-      this.store.add(record);
+      this.publish(record);
       return { image: { width: source.width, height: source.height, data }, record };
     } finally {
       release();
@@ -156,14 +185,16 @@ export class FramePipelineImpl implements FramePipeline {
   }
 
   async raw(req: CaptureRequest, signal: AbortSignal): Promise<RawFrame> {
-    const release = await this.host.acquire(signal);
-    try {
-      const frame = await this.requireScreen().capture(req, signal);
-      this.host.noteEpoch(frame.epoch);
-      return frame;
-    } finally {
-      release();
-    }
+    return this.host.retryRead(signal, async () => {
+      const release = await this.host.acquire(signal);
+      try {
+        const frame = await this.requireScreen().capture(req, signal);
+        this.host.noteEpoch(frame.epoch);
+        return frame;
+      } finally {
+        release();
+      }
+    });
   }
 
   /** Phase 1a: one display, the whole framebuffer. Named displays and their validation arrive in 1b. */

@@ -91,13 +91,20 @@ async function save(conn, name, region) {
   return file;
 }
 
-async function key(conn, mapper, code, down) { await conn.keyEvent(mapper.keysym(code, down), down); }
+async function key(conn, mapper, code, down) {
+  const sym = mapper.keysym(code, down);
+  await conn.keyEvent(sym, down);
+  return sym;
+}
+/** Sends the combination and returns the keysyms in the order sent, as hex. */
 async function combo(conn, text) {
   const mapper = new KeyStrokeMapper();
   const codes = parseCombo(text);
-  for (const c of codes) await key(conn, mapper, c, true);
+  const sent = [];
+  for (const c of codes) sent.push(`+0x${(await key(conn, mapper, c, true)).toString(16)}`);
   await sleep(60);
-  for (const c of [...codes].reverse()) await key(conn, mapper, c, false);
+  for (const c of [...codes].reverse()) sent.push(`-0x${(await key(conn, mapper, c, false)).toString(16)}`);
+  return sent;
 }
 async function typeBare(conn, text) {
   for (const ch of text) {
@@ -211,11 +218,13 @@ async function v14() {
   try {
     const shots = {};
     for (const c of ['Ctrl+Shift+Escape', 'Ctrl+Shift+T', 'Alt+Shift+Tab']) {
-      await combo(conn, c);
+      const keysyms = await combo(conn, c);
       await sleep(1200);
-      shots[c] = await save(conn, `v14-${c.replace(/\+/g, '-')}`);
+      shots[c] = { keysyms, after: await save(conn, `v14-${c.replace(/\+/g, '-')}`) };
     }
-    report('V14', shots, 'Did each combination act as sent: Task Manager; reopen closed tab (browser focused); reverse window switch?');
+    // With Shift down, Tab is sent as ISO_Left_Tab (0xfe20), the shifted keysym of the Tab key, not Tab (0xff09).
+    // Record whether the server took 0xfe20 as Shift+Tab for the reverse window switch.
+    report('V14', shots, 'Did each combination act as sent: Task Manager; reopen closed tab (browser focused); reverse window switch? Alt+Shift+Tab sends ISO_Left_Tab 0xfe20, not Tab 0xff09: note whether the server honoured it.');
   } finally { conn.close(); }
 }
 

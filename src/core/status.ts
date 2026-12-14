@@ -1,5 +1,6 @@
 // desktop_status (§4.4): is this target usable right now, and if not, why. Changes nothing.
 import type { Clock, Gate } from '../api/common.js';
+import type { ErrorBody } from '../api/errors.js';
 import type { PictureReading } from '../api/facets.js';
 import type { Session } from '../api/frontend.js';
 import type { TargetStatus } from '../api/services.js';
@@ -10,7 +11,8 @@ export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signa
   const probe = await rt.probe(signal);
   const facets = rt.backend.facets;
   const now = clock.now();
-  const picture: PictureReading = probe.picture ?? { state: probe.reachable ? 'standby' : 'unknown' };
+  // A probe error (a non-RFB service, RFB 3.3) wins over reachability: the target is not usable.
+  const picture: PictureReading = probe.picture ?? { state: probe.reachable && !probe.error ? 'standby' : 'unknown' };
   const layout = rt.frames.displays();
   const track = rt.pointer.track();
   const def = rt.frames.defaultFrame(session);
@@ -29,7 +31,7 @@ export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signa
   const status: TargetStatus = {
     target: rt.name,
     backend: rt.entry.plugin.id,
-    verdict: verdict(probe.reachable, picture, rt.backend.session().state, held.length, probe.error?.situation),
+    verdict: verdict(probe.reachable, picture, rt.backend.session().state, held.length, probe.error),
     reachable: probe.reachable,
     session: rt.sessionInfo(),
     picture,
@@ -62,8 +64,9 @@ export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signa
   return status;
 }
 
-function verdict(reachable: boolean, picture: PictureReading, session: string, held: number, error?: string): string {
-  if (!reachable) return `unreachable: ${error ?? 'the target did not answer'}`;
+function verdict(reachable: boolean, picture: PictureReading, session: string, held: number, error?: ErrorBody): string {
+  if (!reachable) return `unreachable: ${error?.situation ?? 'the target did not answer'}`;
+  if (error) return `not usable: ${error.situation}`;
   const heldNote = held > 0 ? `; ${held} key(s) or button(s) held` : '';
   switch (picture.state) {
     case 'visible': return `ready${heldNote}`;

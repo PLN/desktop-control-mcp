@@ -83,12 +83,14 @@ export const mcpStdio: AccessTransport<StdioConfig> = {
     };
     server.onclose = finish;
     // The SDK transport does not notice stdin ending by itself.
-    process.stdin.once('end', () => { void server.close().finally(finish); });
+    const onEnd = () => { void server.close().finally(finish); };
+    process.stdin.once('end', onEnd);
     await server.connect(transport);
     return {
       describe: 'MCP on stdio',
       ended,
       async close() {
+        process.stdin.off('end', onEnd);
         await server.close().catch(() => {});
         finish();
       },

@@ -75,7 +75,12 @@ export function parseJsonStrict(text: string): unknown {
       if (c! < ' ') fail('control character in string');
       i++;
     }
-    return JSON.parse(text.slice(start, i)) as string;
+    try {
+      return JSON.parse(text.slice(start, i)) as string;
+    } catch {
+      i = start;
+      return fail('invalid escape in string');
+    }
   };
   const num = (): number => {
     const m = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(i));

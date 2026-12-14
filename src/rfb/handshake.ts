@@ -75,6 +75,11 @@ export async function rfbHandshake(reader: StreamReader, opts: HandshakeOptions)
   const result = await reader.u32(signal);
   if (result !== 0) {
     const reason = await readReason(reader, signal).catch(() => '');
+    if (want === SecurityType.None) {
+      // No password was sent, so a refusal here is not about one.
+      throw new RfbError('AUTH_FAILED', 'server_refused', `the VNC server refused the connection${reason ? `: ${reason}` : ''}`,
+        { serverMessage: reason, securityResult: result, phase: 'security_result' });
+    }
     const tooMany = result === 2 || /too many|blacklist|attempt/i.test(reason);
     throw new RfbError('AUTH_FAILED', tooMany ? 'too_many_attempts' : 'bad_password',
       tooMany

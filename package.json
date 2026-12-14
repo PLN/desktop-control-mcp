@@ -24,7 +24,8 @@
     "lint:deps": "node scripts/check-deps.mjs",
     "lint:scripts": "node scripts/check-allow-scripts.mjs",
     "build:test": "tsc -p tsconfig.test.json",
-    "test": "npm run build && npm run build:test && node --test --test-concurrency=4 \".test-dist/test/unit/**/*.test.js\" \".test-dist/test/integration/**/*.test.js\""
+    "clean:test": "node -e \"require('node:fs').rmSync('.test-dist', { recursive: true, force: true })\"",
+    "test": "npm run clean:test && npm run build && npm run build:test && node --test --test-concurrency=4 \".test-dist/test/unit/**/*.test.js\" \".test-dist/test/integration/**/*.test.js\""
   },
   "allowScripts": {},
   "dependencies": {

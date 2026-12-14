@@ -5,7 +5,7 @@ import type { Session } from '../../api/frontend.js';
 import type { DomCode, KeyLayout } from '../../api/keys.js';
 import type { KeyboardService, TypeReport } from '../../api/services.js';
 import { cleanupSignal } from '../clock.js';
-import { err, isControlError, withDefaults } from '../errors.js';
+import { err, isControlError, override, toControlError, withDefaults, type ControlError } from '../errors.js';
 import type { InputGateImpl } from '../input-gate.js';
 import { parseCombo } from './names.js';
 
@@ -19,6 +19,11 @@ export interface KeyboardHost {
   readonly layout: KeyLayout;
   readonly gate: InputGateImpl;
   keyboard(): KeyboardFacet | undefined;
+  /**
+   * Aborts when the connection this call runs on is lost. Input of one connection is never sent on
+   * the next: what it would have released goes to the reconnect cleanup record instead.
+   */
+  live(): AbortSignal;
   /** Keys whose release could not be written go to the reconnect cleanup record (§4.1). */
   unreleased(ids: readonly string[]): void;
 }
@@ -30,56 +35,59 @@ export class KeyboardServiceImpl implements KeyboardService {
     const codes = parseCombo(combo);
     const facet = this.facet();
     const holdMs = Math.min(Math.max(0, opts.holdMs ?? 0), MAX_HOLD_MS);
-    const pressed: DomCode[] = [];
+    const live = this.host.live();
+    const sig = AbortSignal.any([signal, live]);
+    // A key the caller already holds (desktop_key down) is part of the chord but not ours to press
+    // or release: Shift held for a selection stays held after Shift+Click-like combinations.
+    const held = new Set(this.host.gate.held().map((h) => h.id));
+    const pressed: DomCode[] = [];          // keys that may be down at the target because of this call
     let failure: unknown = null;
     try {
       for (const code of codes) {
-        await facet.key({ code, down: true }, signal);
+        if (held.has(`key ${code}`)) continue;
+        try {
+          await facet.key({ code, down: true }, sig);
+        } catch (e) {
+          if (!notSent(e)) pressed.push(code);
+          throw e;
+        }
         pressed.push(code);
         this.host.gate.noteInput('keyboard');
       }
-      if (holdMs > 0) await this.host.clock.sleep(holdMs, signal);
+      if (holdMs > 0) await this.host.clock.sleep(holdMs, sig);
     } catch (e) {
       failure = e;
-    } finally {
-      // Release in reverse order, on a signal of its own: the call's signal may already be aborted.
-      const cleanup = cleanupSignal();
-      const stuck: string[] = [];
-      for (const code of [...pressed].reverse()) {
-        try {
-          await facet.key({ code, down: false }, cleanup);
-        } catch {
-          stuck.push(`key ${code}`);
-        }
-      }
-      if (stuck.length) {
-        this.host.unreleased(stuck);
-        throw err('INPUT_STATE_UNKNOWN', `could not release ${stuck.join(', ')}; they may still be held on the target`, {
-          target: this.host.target, cause: 'reset_after_send', input: 'unknown',
-          next: [{ tool: 'desktop_release_all', args: { target: this.host.target } }, { tool: 'desktop_screenshot', args: { target: this.host.target } }],
-        });
-      }
     }
-    if (failure) throw markInput(failure, pressed.length > 0 ? 'unknown' : 'not_sent');
+    // Release in reverse order, on a signal of its own: the call's signal may already be aborted.
+    const stuck = await this.release([...pressed].reverse(), live);
+    if (stuck.length) {
+      this.host.unreleased(stuck);
+      throw unknownState(this.host.target, `could not release ${stuck.join(', ')}; they may still be held on the target`, stuck);
+    }
+    if (failure) throw partial(failure, pressed.length > 0);
     return { keys: codes };
   }
 
   async down(key: string, session: Session, signal: AbortSignal): Promise<{ key: string }> {
     const code = this.single(key);
+    const id = `key ${code}`;
     try {
-      await this.facet().key({ code, down: true }, signal);
+      await this.facet().key({ code, down: true }, AbortSignal.any([signal, this.host.live()]));
     } catch (e) {
-      throw markInput(e, 'unknown');
+      if (notSent(e)) throw e;
+      // The key-down may have arrived: whatever happens next, it is released on reconnect.
+      this.host.unreleased([id]);
+      throw partial(e, true, 'unknown');
     }
     this.host.gate.noteInput('keyboard');
-    this.host.gate.noteHeld(`key ${code}`, session, true);
+    this.host.gate.noteHeld(id, session, true);
     return { key: code };
   }
 
   async up(key: string, session: Session, signal: AbortSignal): Promise<{ key: string }> {
     const code = this.single(key);
     try {
-      await this.facet().key({ code, down: false }, signal);
+      await this.facet().key({ code, down: false }, AbortSignal.any([signal, this.host.live()]));
     } catch (e) {
       throw markInput(e, 'unknown');
     }
@@ -96,10 +104,13 @@ export class KeyboardServiceImpl implements KeyboardService {
     if (facet.textPath === 'layout' && facet.leds?.()?.caps) {
       warnings.push('Caps Lock is on at the target: letters are inverted on this keyboard path');
     }
+    const sig = AbortSignal.any([signal, this.host.live()]);
     let outcome;
     try {
-      outcome = await facet.type({ text: normalised, interKeyDelayMs: opts.delayMs ?? DEFAULT_INTER_KEY_DELAY_MS }, signal);
+      outcome = await facet.type({ text: normalised, interKeyDelayMs: opts.delayMs ?? DEFAULT_INTER_KEY_DELAY_MS }, sig);
     } catch (e) {
+      const unreleased = isControlError(e) ? e.body.details?.unreleased : undefined;
+      if (Array.isArray(unreleased) && unreleased.length) this.host.unreleased(unreleased as string[]);
       throw markInput(e, 'unknown');
     }
     this.host.gate.noteInput('keyboard');
@@ -115,7 +126,24 @@ export class KeyboardServiceImpl implements KeyboardService {
 
   /** Releases every held key on the target, whoever holds it. Runs inside an InputGate slot. */
   async releaseAll(_signal: AbortSignal): Promise<readonly string[]> {
-    return this.host.gate.releaseNow((h) => h.id.startsWith('key '), 'desktop_release_all');
+    const r = await this.host.gate.releaseNow((h) => h.id.startsWith('key '), 'desktop_release_all');
+    if (r.failed.length || r.recorded.length) throw releaseFailed(this.host.target, r.released, r.failed, r.recorded);
+    return r.released;
+  }
+
+  /** Key-ups for keys this call pressed; on a lost connection they are not sent but recorded. */
+  private async release(codes: readonly DomCode[], live: AbortSignal): Promise<string[]> {
+    const facet = this.facet();
+    const stuck: string[] = [];
+    for (const code of codes) {
+      if (live.aborted) { stuck.push(`key ${code}`); continue; }
+      try {
+        await facet.key({ code, down: false }, cleanupSignal());
+      } catch {
+        stuck.push(`key ${code}`);
+      }
+    }
+    return stuck;
   }
 
   /** The whole text is checked before the first key is sent: half a password is worse than none. */
@@ -153,4 +181,36 @@ export class KeyboardServiceImpl implements KeyboardService {
 
 function markInput(e: unknown, input: 'not_sent' | 'unknown'): unknown {
   return isControlError(e) ? withDefaults(e, { input }) : e;
+}
+
+export function notSent(e: unknown): boolean {
+  return isControlError(e) && e.body.input === 'not_sent';
+}
+
+/**
+ * The failure of a call that may already have delivered input: never "not sent", never retryable.
+ * A repeated key press or click is worse than a reported doubt (§4.2).
+ */
+export function partial(e: unknown, delivered: boolean, input?: 'sent' | 'unknown'): unknown {
+  if (!delivered) return markInput(e, 'not_sent');
+  const ce = isControlError(e) ? e : toControlError(e);
+  const was = ce.body.input;
+  return override(ce, { input: input ?? (was === 'unknown' ? 'unknown' : 'sent'), retryable: false });
+}
+
+export function unknownState(target: string, situation: string, unreleased: readonly string[]): ControlError {
+  return err('INPUT_STATE_UNKNOWN', situation, {
+    target, cause: 'reset_after_send', input: 'unknown', retryable: false,
+    next: [{ tool: 'desktop_release_all', args: { target } }, { tool: 'desktop_screenshot', args: { target } }],
+    details: { unreleased },
+  });
+}
+
+export function releaseFailed(target: string, released: readonly string[], failed: readonly { id: string; error: string }[], recorded: readonly string[] = []): ControlError {
+  const ids = [...failed.map((f) => f.id), ...recorded];
+  return err('INPUT_STATE_UNKNOWN', `could not release ${ids.join(', ')}; they may still be held on the target`, {
+    target, cause: 'release_failed', input: 'unknown', retryable: false,
+    next: [{ tool: 'desktop_screenshot', args: { target } }],
+    details: { released, failed, ...(recorded.length ? { recordedForReconnect: recorded } : {}) },
+  });
 }

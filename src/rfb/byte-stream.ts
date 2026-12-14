@@ -4,7 +4,11 @@ export interface ByteStream {
   /** Exactly n bytes, or a rejection when the stream ends first. */
   read(n: number, signal?: AbortSignal): Promise<Uint8Array>;
   write(data: Uint8Array): Promise<void>;
-  close(): void;
+  /**
+   * graceful: flush pending writes and end the stream in an orderly way (deliberate disconnects);
+   * otherwise tear it down at once.
+   */
+  close(opts?: { graceful?: boolean }): void;
   /** Settles when the stream has ended, with the reason. */
   readonly closed: Promise<{ error?: Error }>;
   /**

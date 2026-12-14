@@ -9,14 +9,38 @@ import { BufferReader, type StreamReader } from '../reader.js';
 const TILE = 64;
 const MAX_COMPRESSED = 64 * 1024 * 1024;
 
+/** The most one rectangle can decompress to: per 64 x 64 tile a sub-encoding byte and at most 4 bytes per pixel. */
+export function maxZrleBytes(width: number, height: number): number {
+  return Math.ceil(width / TILE) * Math.ceil(height / TILE) * (1 + TILE * TILE * 4);
+}
+
+interface Inflation {
+  limit: number;
+  size: number;
+  out: Buffer[];
+  fail(e: Error): void;
+}
+
 export class ZrleDecoder {
   private readonly inflater = zlib.createInflate();
-  private out: Buffer[] = [];
+  private current: Inflation | null = null;
   private error: Error | null = null;
+  private closed = false;
 
   constructor() {
-    this.inflater.on('data', (c: Buffer) => this.out.push(c));
+    this.inflater.on('data', (c: Buffer) => {
+      const cur = this.current;
+      if (!cur) return;
+      cur.size += c.length;
+      if (cur.size > cur.limit) {
+        cur.fail(new RfbError('PROTOCOL_ERROR', 'bad_frame', `ZRLE rectangle decompresses to more than ${cur.limit} bytes`));
+        return;
+      }
+      cur.out.push(c);
+    });
+    // A permanent listener: an 'error' with no listener would be an uncaught exception.
     this.inflater.on('error', (e: Error) => { this.error = e; });
+    this.inflater.on('close', () => { this.closed = true; });
   }
 
   async decode(reader: StreamReader, fb: Framebuffer, r: FbRect, signal?: AbortSignal): Promise<void> {
@@ -26,7 +50,7 @@ export class ZrleDecoder {
       throw new RfbError('PROTOCOL_ERROR', 'bad_frame', `ZRLE rectangle claims ${length} compressed bytes`);
     }
     const compressed = await reader.bytes(length, signal);
-    const raw = await this.inflate(compressed);
+    const raw = await this.inflate(compressed, maxZrleBytes(r.width, r.height));
     paintTiles(new BufferReader(raw), fb, r);
   }
 
@@ -36,26 +60,57 @@ export class ZrleDecoder {
 
   /**
    * Feeds one rectangle's compressed bytes and returns everything they decompress to. The server
-   * ends each rectangle with a sync flush, so its output is complete once the flush has run.
+   * ends each rectangle with a sync flush, so its output is complete once the flush has run. Corrupt
+   * input or close() mid-decode emit 'error' or 'close' and never run the flush callback: both
+   * settle the call here instead.
    */
-  private inflate(data: Uint8Array): Promise<Uint8Array> {
+  private inflate(data: Uint8Array, limit: number): Promise<Uint8Array> {
     return new Promise((resolve, reject) => {
       if (this.error) { reject(zlibError(this.error)); return; }
+      if (this.closed) { reject(closedError()); return; }
+      let settled = false;
+      const onError = (e: Error) => cur.fail(zlibError(e));
+      const onClose = () => cur.fail(closedError());
+      const finish = () => {
+        settled = true;
+        this.current = null;
+        this.inflater.off('error', onError);
+        this.inflater.off('close', onClose);
+      };
+      const cur: Inflation = {
+        limit, size: 0, out: [],
+        fail: (e) => {
+          if (settled) return;
+          finish();
+          // The stream's state is unknown after a failure: no later rectangle may use it.
+          this.error ??= e;
+          this.inflater.destroy();
+          reject(e);
+        },
+      };
+      this.current = cur;
+      this.inflater.once('error', onError);
+      this.inflater.once('close', onClose);
       this.inflater.write(data);
       this.inflater.flush(zlib.constants.Z_SYNC_FLUSH, () => {
         // Output pushed while the flush completed is emitted before the next macrotask.
         setImmediate(() => {
-          if (this.error) { reject(zlibError(this.error)); return; }
-          const result = this.out.length === 1 ? this.out[0]! : Buffer.concat(this.out);
-          this.out = [];
-          resolve(result);
+          if (settled) return;
+          if (this.error) { cur.fail(zlibError(this.error)); return; }
+          finish();
+          resolve(cur.out.length === 1 ? cur.out[0]! : Buffer.concat(cur.out));
         });
       });
     });
   }
 }
 
+function closedError(): RfbError {
+  return new RfbError('SESSION_LOST', 'closed', 'the connection was closed while a ZRLE rectangle was being decoded');
+}
+
 function zlibError(e: Error): RfbError {
+  if (e instanceof RfbError) return e;
   return new RfbError('PROTOCOL_ERROR', 'bad_frame', `ZRLE zlib stream is corrupt: ${e.message}`);
 }
 
