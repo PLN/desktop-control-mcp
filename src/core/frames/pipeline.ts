@@ -5,7 +5,7 @@ import type { CaptureRequest, DisplayRect, RawFrame, RawImage, ReportedDisplay, 
 import type { Session } from '../../api/frontend.js';
 import type { Point, Rect, Size } from '../../api/geometry.js';
 import type { DisplayLayout, FramePipeline, FrameRecord, PixelsOptions, Shot, ShotRequest } from '../../api/services.js';
-import { err } from '../errors.js';
+import { err, isControlError } from '../errors.js';
 import type { ScreenshotConfig } from '../registry.js';
 import { resolveLayout, type ResolvedLayout } from './displays.js';
 import { encodeImage, fitSize, MIME } from './encode.js';
@@ -69,8 +69,12 @@ export class FramePipelineImpl implements FramePipeline {
     return tag;
   }
 
-  private publish(record: FrameRecord): void {
+  private publish(record: FrameRecord, session: Session): void {
     const t = this.host.target;
+    // A session that closed while its screenshot was being encoded gets no frame store back.
+    if (session.signal?.aborted) {
+      throw err('SESSION_LOST', 'the session closed while the screenshot was being prepared', { target: t, cause: 'session_closed', input: 'not_sent', retryable: false });
+    }
     if (record.generation !== this.host.generation()) {
       throw err('SESSION_LOST', 'the connection was replaced while the screenshot was being prepared', { target: t, cause: 'reconnected', retryable: true });
     }
@@ -79,8 +83,8 @@ export class FramePipelineImpl implements FramePipeline {
     this.store.add(record);
   }
 
-  remember(record: FrameRecord): void {
-    this.publish(record);
+  remember(record: FrameRecord, session: Session): void {
+    this.publish(record, session);
   }
 
   /**
@@ -89,15 +93,27 @@ export class FramePipelineImpl implements FramePipeline {
    */
   private locate(session: Session, req: ShotRequest): { regionSrc: { source: Rect; record: FrameRecord } | null; display: { name: string; rect: Rect | undefined } | null } {
     const regionSrc = req.region ? this.rectToSource(session, req.region, req.frameId) : null;
-    return { regionSrc, display: regionSrc ? null : this.pickDisplay(req.display, this.displays()) };
+    if (regionSrc) return { regionSrc, display: null };
+    try {
+      return { regionSrc, display: this.pickDisplay(req.display, this.displays()) };
+    } catch (e) {
+      // Before the first frame the reported layout is not known yet: a name it may hold (d2) is
+      // looked up once the capture has brought it, and the whole framebuffer is captured.
+      if (req.display !== undefined && this.host.screen()?.size() == null && isControlError(e) && e.body.code === 'DISPLAY_UNKNOWN') {
+        return { regionSrc, display: { name: req.display, rect: undefined } };
+      }
+      throw e;
+    }
   }
 
   /**
    * The source rectangle of a captured frame. A display is looked up again in the layout for the
    * frame's own size: when the configured rectangles no longer fit it, a request that names one
-   * fails instead of showing the wrong pixels (§6.3).
+   * fails instead of showing the wrong pixels (§6.3). The rectangle must lie inside the one the
+   * capture was asked to refresh: a layout change during the capture that moved or widened the
+   * display would otherwise show pixels nobody re-read.
    */
-  private settle(req: ShotRequest, located: ReturnType<FramePipelineImpl['locate']>, frame: RawFrame): { name: string; source: Rect } {
+  private settle(req: ShotRequest, located: ReturnType<FramePipelineImpl['locate']>, frame: RawFrame, epochBefore: number): { name: string; source: Rect } {
     const full = { x: 0, y: 0, width: frame.width, height: frame.height };
     if (located.regionSrc) {
       const source = clip(located.regionSrc.source, full);
@@ -105,7 +121,26 @@ export class FramePipelineImpl implements FramePipeline {
       return { name: located.regionSrc.record.display, source };
     }
     const d = this.pickDisplay(req.display, this.layoutFor({ width: frame.width, height: frame.height }));
-    return { name: d.name, source: d.rect ?? full };
+    const source = d.rect ?? full;
+    // What the capture re-read: the asked rectangle as the connection clips it to the framebuffer
+    // (all of it when nothing is left), or every pixel when the frame is of a new epoch, whose
+    // mandatory first frame arrived during this call.
+    const asked = located.display?.rect;
+    const refreshed = asked && frame.epoch === epochBefore ? (clip(asked, full) ?? full) : full;
+    if (!inside(source, refreshed)) {
+      throw stale(this.host.target, 'layout_changed', `the display layout changed while the screenshot was being taken (display "${d.name}" moved)`);
+    }
+    return { name: d.name, source };
+  }
+
+  /** The rectangle of the display a frame belongs to, in a frame of this size; null when it is gone. */
+  private displayRect(name: string, frame: { width: number; height: number }): Rect | null {
+    try {
+      const d = this.pickDisplay(name, this.layoutFor({ width: frame.width, height: frame.height }));
+      return d.rect ?? { x: 0, y: 0, width: frame.width, height: frame.height };
+    } catch {
+      return null;
+    }
   }
 
   private async shotOnce(session: Session, req: ShotRequest, requestSeq: number, signal: AbortSignal): Promise<Shot> {
@@ -113,9 +148,10 @@ export class FramePipelineImpl implements FramePipeline {
     try {
       const screen = this.requireScreen();
       const located = this.locate(session, req);
+      const epochBefore = this.host.epoch();
       const { frame, generation, layoutRev } = await this.captureTagged(screen, this.captureRequest(req, located.regionSrc?.source ?? located.display?.rect), signal);
       if (located.regionSrc) this.checkRegionSource(located.regionSrc.record, generation, frame.epoch, layoutRev);
-      const { name, source } = this.settle(req, located, frame);
+      const { name, source } = this.settle(req, located, frame, epochBefore);
       const format = req.format ?? this.host.defaults.format;
       const quality = req.quality ?? this.host.defaults.quality;
       const size = located.regionSrc
@@ -128,8 +164,11 @@ export class FramePipelineImpl implements FramePipeline {
         display: name, source, image: size,
         kind: located.regionSrc ? 'region' : 'view', requestSeq, createdAt: this.host.clock.now(),
       };
-      this.publish(record);
-      const blank = isBlankRect(frame, source);
+      this.publish(record, session);
+      // Blankness is judged over the display, not a zoomed region of it (§6.5): a black corner of a
+      // lit screen is not a sleeping display.
+      const pictureRect = located.regionSrc ? (this.displayRect(name, frame) ?? source) : source;
+      const blank = isBlankRect(frame, pictureRect);
       return {
         record,
         image: { mimeType: MIME[format], data },
@@ -146,14 +185,19 @@ export class FramePipelineImpl implements FramePipeline {
     return this.host.retryRead(signal, () => this.pixelsOnce(session, req, requestSeq, signal, opts));
   }
 
+  /**
+   * Refuses, before connecting, a pixels() request whose rectangle is known already to be too large:
+   * a region of an earlier frame, a configured display, or the framebuffer of a live session (§6.4).
+   */
+  preflight(session: Session, req: ShotRequest, opts: PixelsOptions): void {
+    if (opts.maxPixels === undefined) return;
+    const early = this.locate(session, req);
+    const before = early.regionSrc?.source ?? early.display?.rect ?? sizeRect(this.requireScreen().size());
+    if (before && before.width > 0) this.checkPixels(session, before, opts.maxPixels);
+  }
+
   private async pixelsOnce(session: Session, req: ShotRequest, requestSeq: number, signal: AbortSignal, opts: PixelsOptions): Promise<{ image: RawImage; record: FrameRecord }> {
-    if (opts.maxPixels !== undefined) {
-      // Refused before connecting when the rectangle is known already: a region of an earlier frame,
-      // a configured display, or the framebuffer of a live session (§6.4).
-      const early = this.locate(session, req);
-      const before = early.regionSrc?.source ?? early.display?.rect ?? sizeRect(this.requireScreen().size());
-      if (before && before.width > 0) this.checkPixels(session, before, opts.maxPixels);
-    }
+    this.preflight(session, req, opts);
     const release = await this.host.acquire(signal);
     try {
       const screen = this.requireScreen();
@@ -163,9 +207,10 @@ export class FramePipelineImpl implements FramePipeline {
         const before = located.regionSrc?.source ?? located.display?.rect ?? sizeRect(screen.size());
         if (before && before.width > 0) this.checkPixels(session, before, opts.maxPixels);
       }
+      const epochBefore = this.host.epoch();
       const { frame, generation, layoutRev } = await this.captureTagged(screen, this.captureRequest(req, located.regionSrc?.source ?? located.display?.rect), signal);
       if (located.regionSrc) this.checkRegionSource(located.regionSrc.record, generation, frame.epoch, layoutRev);
-      const { name, source } = this.settle(req, located, frame);
+      const { name, source } = this.settle(req, located, frame, epochBefore);
       if (opts.maxPixels !== undefined) this.checkPixels(session, source, opts.maxPixels);
       const data = new Uint8Array(source.width * source.height * 4);
       for (let row = 0; row < source.height; row++) {
@@ -178,7 +223,7 @@ export class FramePipelineImpl implements FramePipeline {
         display: name, source,
         image: { width: source.width, height: source.height }, kind: 'ocr', requestSeq, createdAt: this.host.clock.now(),
       };
-      if (opts.register !== false) this.publish(record);
+      if (opts.register !== false) this.publish(record, session);
       return { image: { width: source.width, height: source.height, data }, record };
     } finally {
       release();
@@ -314,10 +359,12 @@ export class FramePipelineImpl implements FramePipeline {
   private pickDisplay(name: string | undefined, layout: ResolvedLayout): { name: string; rect: Rect | undefined } {
     const wanted = name ?? layout.default;
     if (wanted === 'all') return { name: 'all', rect: undefined };
-    const d = layout.list.find((x) => x.name === wanted);
-    if (d) return { name: d.name, rect: d };
     const t = this.host.target;
-    const configured = layout.mismatch?.configured.find((x) => x.name === wanted);
+    // A configured display that no longer fits is refused by its name before the fallback layout is
+    // searched: the backend may report a screen of the same name (d1) elsewhere on the framebuffer.
+    const configured = name !== undefined ? layout.mismatch?.configured.find((x) => x.name === wanted) : undefined;
+    const d = configured ? undefined : layout.list.find((x) => x.name === wanted);
+    if (d) return { name: d.name, rect: d };
     if (configured && layout.mismatch) {
       const fb = layout.mismatch.framebuffer;
       throw err('DISPLAY_LAYOUT_MISMATCH', `display "${wanted}" (${configured.width}x${configured.height} at ${configured.x},${configured.y}) does not fit the ${fb.width}x${fb.height} framebuffer; its pixels are not shown rather than shown from the wrong place`, {
@@ -365,6 +412,10 @@ function stale(target: string, cause: string, situation: string) {
 
 function sizeRect(s: Size | null): Rect | null {
   return s ? { x: 0, y: 0, width: s.width, height: s.height } : null;
+}
+
+function inside(r: Rect, bound: Rect): boolean {
+  return r.x >= bound.x && r.y >= bound.y && r.x + r.width <= bound.x + bound.width && r.y + r.height <= bound.y + bound.height;
 }
 
 function clip(r: Rect, bound: Rect): Rect | null {

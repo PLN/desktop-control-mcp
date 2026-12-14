@@ -107,11 +107,8 @@ export class VncTargetBackend implements TargetBackend {
     const signalFacet: SignalFacet = {
       picture: async () => this.picture(),
       // One press of F15, which applications ignore; never Space or Enter, never repeated (§6.5).
-      wake: async (signal) => {
-        await this.key({ code: 'F15', down: true }, signal);
-        await this.key({ code: 'F15', down: false }, cleanupSignal());
-        return { sent: 'F15' };
-      },
+      // The core presses it with the keyboard service's guaranteed release and reconnect cleanup.
+      wakeKey: 'F15',
     };
     this.facets = { screen, keyboard, pointer, clipboard, displays, signal: signalFacet };
   }

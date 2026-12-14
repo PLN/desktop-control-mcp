@@ -18,7 +18,8 @@ export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signa
   const def = rt.frames.defaultFrame(session);
   let position = null;
   let frameId: string | undefined;
-  if (track.pos && def && def.generation === rt.generation() && def.epoch === rt.epoch()) {
+  // Only a frame the next mouse call would accept: same connection, size and display layout.
+  if (track.pos && def && def.generation === rt.generation() && def.epoch === rt.epoch() && def.layoutRev === rt.layoutRev()) {
     position = rt.frames.toImage(track.pos, def);
     if (position) frameId = def.id;
   }

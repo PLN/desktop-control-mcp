@@ -141,7 +141,7 @@ function build(opts: CoreOptions, logging: Logging): Core {
       // queue behind their running calls; then each target lets its running input call finish its
       // own key-ups, releases what is still held and disconnects, within one 2 s budget.
       router.beginShutdown();
-      router.closeAll();
+      void router.closeAll();
       router.ocr.shutdown();
       await Promise.all([...runtimes.values()].map((rt) => rt.shutdown().catch((e) => log.warn('shutdown failed', { target: rt.name, error: e }))));
     },

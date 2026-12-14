@@ -14,7 +14,7 @@ import { parseRegistry } from '../../src/core/registry.js';
 import { TargetRuntimeImpl } from '../../src/core/target-runtime.js';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-const session: Session = { id: 's1', transport: 'test', ceiling: new Set(['input']), close() {} };
+const session: Session = { id: 's1', transport: 'test', ceiling: new Set(['input']), close: async () => {} };
 
 class FakeBackend implements TargetBackend {
   state: SessionState['state'] = 'disconnected';

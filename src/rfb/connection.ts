@@ -345,8 +345,11 @@ export class RfbConnection {
     let written = 0;
     let initialToSkip = 0;
     let toSkip = 0;
-    let received = 0;
+    /** Pixel updates consumed while draining: each answered one stale request or one of our probes. */
+    let drained = 0;
     let probesSent = 0;
+    /** Probe replies that arrived after the real request and were skipped. */
+    let lateProbes = 0;
     let freshWritten = false;
     let completed = false;
     let currentRects: FbRect[] = [];
@@ -394,11 +397,11 @@ export class RfbConnection {
           // A metadata-only update (e.g. a standalone -308) neither drains a stale pixel reply nor
           // satisfies a refresh.
           if (!pixels) return;
-          if (offset >= fromOffset) received++;
           // Still draining stale replies from before this refresh (whether an update began before
           // or after our first write).
           if (toSkip > 0) {
             toSkip--;
+            drained++;
             if (toSkip > 0) sendProbe().catch(fail);
             else if (!freshWritten) sendFresh().catch(fail);
             return;
@@ -408,6 +411,7 @@ export class RfbConnection {
           // Ignore a leftover 1×1 probe reply that arrived after sendFresh() was written.
           if (probesSent > 0 && currentRects.length === 1 && isProbeRect(currentRects[0]!)) {
             probesSent--;
+            lateProbes++;
             return;
           }
           for (const rect of currentRects) coverage.add(rect);
@@ -422,9 +426,12 @@ export class RfbConnection {
         cleanup: () => {
           writes.abort();
           // Cancelled, timed out or restarted: any uncollected replies (existing strays plus
-          // requests this refresh actually wrote, minus pixel updates already received) remain in flight.
+          // requests this refresh actually wrote, minus the updates that answered them) remain in flight.
+          // A partial answer to the real request does not retire it: a server may send the rest of
+          // the region in later updates, which must not satisfy the next refresh. Until coverage is
+          // complete, the real request counts as one uncollected reply.
           if (!completed) {
-            const uncollected = Math.max(0, initialToSkip + written - received);
+            const uncollected = Math.max(freshWritten ? 1 : 0, initialToSkip + written - drained - lateProbes);
             if (uncollected > 0) this.markStray(uncollected, fromOffset === Infinity ? this.stream.bytesReceived : fromOffset);
           }
         },

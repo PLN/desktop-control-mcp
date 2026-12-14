@@ -19,6 +19,11 @@ export const MAX_BODY_BYTES = 1024 * 1024;
 export const DEFAULT_MAX_SESSIONS = 64;
 export const SESSION_IDLE_MS = 24 * 60 * 60 * 1000;
 export const RETRY_AFTER_SECONDS = 60;
+/**
+ * Ending a session waits this long for its running calls to finish their releases and for their
+ * responses to be written; a response still open after it is answered with an error.
+ */
+export const SESSION_CLOSE_BUDGET_MS = 5000;
 
 export interface HttpConfig {
   host: string;
@@ -56,6 +61,10 @@ interface Entry {
   transport: StreamableHTTPServerTransport;
   session: Session | null;
   lastUsed: number;
+  /** Responses of requests still being answered. */
+  readonly active: Set<ServerResponse>;
+  /** Set once the session is ending: it takes no new request, and this settles when it has ended. */
+  closing: Promise<void> | null;
 }
 
 class HttpFront {
@@ -176,6 +185,8 @@ class HttpFront {
         return;
       }
       e.lastUsed = Date.now();
+      e.active.add(res);
+      res.once('close', () => e.active.delete(res));
       await e.transport.handleRequest(req, res, parsed);
       return;
     }
@@ -213,7 +224,8 @@ class HttpFront {
         }
         return entry!.session;
       });
-      entry = { id: '', server, transport, session: null, lastUsed: Date.now() };
+      entry = { id: '', server, transport, session: null, lastUsed: Date.now(), active: new Set([res]), closing: null };
+      res.once('close', () => entry?.active.delete(res));
       await server.connect(transport);
       await transport.handleRequest(req, res, parsed);
     } finally {
@@ -228,12 +240,30 @@ class HttpFront {
     }
   }
 
-  /** Ends a session: drops its frames, releases its held input (§4.2), closes its MCP server. */
-  private async closeEntry(e: Entry): Promise<void> {
-    if (!this.sessions.delete(e.id)) return;
-    e.session?.close();
-    e.session = null;
-    await e.server.close().catch(() => {});
+  /**
+   * Ends a session (DELETE, reaping, shutdown): it takes no new request from here on; its running
+   * calls are cancelled and finish their own releases, and its held input is released (§4.2); every
+   * request still open gets its answer; then its MCP server closes. Bounded by SESSION_CLOSE_BUDGET_MS.
+   */
+  private closeEntry(e: Entry): Promise<void> {
+    e.closing ??= (async () => {
+      this.sessions.delete(e.id);
+      const deadline = Date.now() + SESSION_CLOSE_BUDGET_MS;
+      const left = () => Math.max(0, deadline - Date.now());
+      if (e.session) await within(e.session.close(), left());
+      while (e.active.size > 0 && left() > 0) await new Promise((r) => setTimeout(r, 10));
+      for (const res of [...e.active]) {
+        this.host.log.warn('http request still open when its session ended; answered with an error', { session: e.session?.id });
+        if (!res.headersSent) {
+          res.writeHead(503, { 'content-type': 'application/json' })
+            .end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: 'The session ended while this request was running; its outcome is unknown' }, id: null }));
+        } else {
+          res.end();
+        }
+      }
+      await e.server.close().catch(() => {});
+    })();
+    return e.closing;
   }
 
   async close(): Promise<void> {
@@ -241,6 +271,12 @@ class HttpFront {
     if (this.reaper) clearInterval(this.reaper);
     await Promise.all([...this.sessions.values()].map((e) => this.closeEntry(e)));
   }
+}
+
+/** Waits for p, at most ms. */
+function within(p: Promise<void>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([p, new Promise<void>((r) => { timer = setTimeout(r, ms); })]).finally(() => clearTimeout(timer));
 }
 
 function isInitialize(body: unknown): boolean {

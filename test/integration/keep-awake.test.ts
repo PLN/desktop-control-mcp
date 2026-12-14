@@ -93,3 +93,20 @@ test('desktop_keep_awake: arguments, defaults, status, and the input gate', asyn
     await h.close();
   }
 });
+
+test('keep-awake on a slow connect takes one hold of the session, and gives it back on stop', async () => {
+  const h = await startHarness();
+  try {
+    const rt = h.core.runtimes.get('lab')!;
+    const acquire = rt.acquire.bind(rt);
+    rt.acquire = async (signal) => { await sleep(300); return acquire(signal); };
+    fast(h);                                                               // ticks every 50 ms ask for the hold meanwhile
+    await h.mock.waitFor(() => f15s(h) >= 1, 3000);
+    await sleep(400);
+    assert.equal(rt.sessionInfo().heldOpenBy, '1 call(s) in progress', 'one hold, not one per tick');
+    rt.keepAwake.stop();
+    assert.equal(rt.sessionInfo().heldOpenBy, undefined, 'stop gives the hold back');
+  } finally {
+    await h.close();
+  }
+});

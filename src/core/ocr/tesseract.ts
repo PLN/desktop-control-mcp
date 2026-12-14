@@ -158,14 +158,22 @@ export class HostTesseract implements OcrService {
     const release = await this.sem.acquire(signal);
     const started = performance.now();
     try {
+      // Checked again after each wait: no child is started at shutdown or for a call that gave up.
+      this.checkOpen(signal);
       const png = await sharp(image.data, { raw: { width: image.width, height: image.height, channels: 4 }, limitInputPixels: this.maxPixels + 1 })
         .removeAlpha().png({ compressionLevel: 1 }).toBuffer();
+      this.checkOpen(signal);
       const tsv = await this.exec(['stdin', 'stdout', '-l', langs.join('+'), '--psm', String(DEFAULT_PSM), 'tsv'], png, signal);
       const parsed = parseTsv(tsv);
       return { text: parsed.text, words: parsed.words, langs, engine: 'host', durationMs: Math.round(performance.now() - started), truncated: parsed.truncated };
     } finally {
       release();
     }
+  }
+
+  private checkOpen(signal: AbortSignal): void {
+    if (this.closed) throw err('OCR_UNAVAILABLE', 'the server is shutting down');
+    if (signal.aborted) throw signal.reason;
   }
 
   private exec(args: string[], input: Buffer, signal: AbortSignal): Promise<string> {

@@ -95,6 +95,7 @@ export class TargetRuntimeImpl implements TargetHandle {
       release: (ids, signal) => this.releaseIds(ids, signal),
     });
     const unreleased = (ids: readonly string[]) => { for (const id of ids) this.cleanupRecord.add(id); };
+    const cleared = (ids: readonly string[]) => { for (const id of ids) this.cleanupRecord.delete(id); };
     this.frames = new FramePipelineImpl({
       target: this.name, clock, defaults: this.config.screenshot, limitInputPixels: deps.limitInputPixels,
       configured: this.config.displays, defaultDisplay: this.config.defaultDisplay, log: deps.log,
@@ -109,7 +110,7 @@ export class TargetRuntimeImpl implements TargetHandle {
     });
     this.keyboard = new KeyboardServiceImpl({
       target: this.name, clock, layout: LAYOUTS.get(this.config.keyboardLayout)!, gate: this.gate,
-      keyboard: () => backend.facets.keyboard, unreleased,
+      keyboard: () => backend.facets.keyboard, unreleased, cleared,
       live: () => this.liveCtl.signal,
     });
     this.pointer = new PointerAdapterImpl({
@@ -120,7 +121,7 @@ export class TargetRuntimeImpl implements TargetHandle {
       epoch: () => this.epoch_,
       unreleased,
       live: () => this.liveCtl.signal,
-      cleared: (ids) => { for (const id of ids) this.cleanupRecord.delete(id); },
+      cleared,
     });
     this.clipboard = new ClipboardServiceImpl(this.name, clock, () => backend.facets.clipboard, this.keyboard);
     this.power = new PowerServiceImpl(this.name, () => backend.facets.power);
@@ -144,7 +145,7 @@ export class TargetRuntimeImpl implements TargetHandle {
       settleMs: () => cfg.pointer.settleMs ?? backend.facets.screen?.latencyHintMs ?? 0,
       fidelity: () => backend.facets.screen?.fidelity ?? 'lossless',
       ocr: { ...(cfg.ocr?.langs ? { langs: cfg.ocr.langs } : {}), ...(cfg.ocr?.minConf !== undefined ? { minConf: cfg.ocr.minConf } : {}) },
-      canWake: Boolean(backend.facets.signal?.wake),
+      canWake: Boolean(backend.facets.signal?.wakeKey ?? backend.facets.signal?.wake),
       hasPower: Boolean(backend.facets.power),
     };
 
@@ -186,10 +187,16 @@ export class TargetRuntimeImpl implements TargetHandle {
   /** SignalFacet.wake (§6.5): one harmless key press. The caller holds the InputGate slot. */
   async wake(signal: AbortSignal): Promise<{ sent: string }> {
     const facet = this.backend.facets.signal;
-    if (!facet?.wake) {
+    let r: { sent: string };
+    if (facet?.wakeKey) {
+      // A key press with guaranteed release: never left down, never lost across a reconnect.
+      await this.keyboard.press(facet.wakeKey, {}, signal);
+      r = { sent: facet.wakeKey };
+    } else if (facet?.wake) {
+      r = await facet.wake(AbortSignal.any([signal, this.liveCtl.signal]));
+    } else {
       throw err('CAPABILITY_UNAVAILABLE', 'this target has no way to wake its display', { target: this.name, cause: 'no_facet', input: 'not_sent' });
     }
-    const r = await facet.wake(AbortSignal.any([signal, this.liveCtl.signal]));
     this.gate.noteInput('keyboard');
     this.log.info('wake input sent', { target: this.name, sent: r.sent });
     return r;

@@ -159,7 +159,9 @@ test('call --session: a screenshot in one invocation, a click on its frameId in 
   try {
     const shot = await cli(['call', 'desktop_screenshot', '{"maxWidth":160,"format":"png"}', '--session', sessionFile, '--json', '--out', path.join(dir, 'shot.png')], env);
     assert.equal(shot.code, 0, shot.stderr);
-    const frameId = (JSON.parse(shot.stdout.slice(0, shot.stdout.lastIndexOf('}') + 1)) as { frameId: string }).frameId;
+    // With --json, stdout is the JSON document alone; the "wrote" note goes to stderr.
+    const frameId = (JSON.parse(shot.stdout) as { frameId: string }).frameId;
+    assert.match(shot.stderr, /wrote .*shot\.png/);
     assert.match(frameId, /^f_/);
     assert.ok(fs.statSync(path.join(dir, 'shot.png')).size > 100);
     assert.equal(r.http.sessions(), 1, 'the session outlives the invocation');
@@ -182,6 +184,61 @@ test('call --session: a screenshot in one invocation, a click on its frameId in 
     const denied = await cli(['call', 'desktop_targets'], { DCM_URL: r.url, DCM_HTTP_BEARER: 'x'.repeat(40) });
     assert.equal(denied.code, 1);
     assert.match(denied.stderr, /refused the bearer token \(401\)/);
+  } finally {
+    await r.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('HTTP DELETE during a running call: its request is answered at once, and DELETE returns after its keys are released', async () => {
+  const r = await start({ DCM_HTTP_ARM: 'input' });
+  try {
+    const { client, transport } = await connect(r.url);
+    const t0 = Date.now();
+    let settledAt = 0;
+    const call = client.callTool({ name: 'desktop_key', arguments: { key: 'a', holdMs: 3000 } }).then(() => { settledAt = Date.now(); }, () => { settledAt = Date.now(); });
+    await r.mock.waitFor(() => r.mock.keys().length === 1);
+    await transport.terminateSession();
+    assert.deepEqual(r.mock.keys(), [{ down: true, keysym: 0x61 }, { down: false, keysym: 0x61 }], 'the key-up went out before DELETE returned');
+    await Promise.race([call, new Promise((res) => setTimeout(res, 1500))]);
+    assert.ok(settledAt > 0 && settledAt - t0 < 2500, 'the running call was answered, not left hanging');
+    assert.equal(r.http.sessions(), 0);
+    await client.close();
+  } finally {
+    await r.close();
+  }
+});
+
+test('call --session: two invocations at once on one session each get their own answer', async () => {
+  const r = await start({ DCM_HTTP_ARM: 'input' });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-call-'));
+  const sessionFile = path.join(dir, 'session.json');
+  const env = { DCM_URL: r.url, DCM_HTTP_BEARER: BEARER };
+  try {
+    assert.equal((await cli(['call', 'desktop_targets', '--session', sessionFile], env)).code, 0);
+    const [key, targets] = await Promise.all([
+      cli(['call', 'desktop_key', '{"key":"a","holdMs":150}', '--session', sessionFile], env),
+      cli(['call', 'desktop_targets', '--session', sessionFile], env),
+    ]);
+    assert.equal(key.code, 0, key.stderr);
+    assert.match(key.stdout, /sent KeyA/);
+    assert.equal(targets.code, 0, targets.stderr);
+    assert.match(targets.stdout, /^lab/);
+    assert.equal(r.http.sessions(), 1);
+  } finally {
+    await r.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('call --session: a session file that cannot be written ends the session it opened', async () => {
+  const r = await start();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-call-'));
+  try {
+    const res = await cli(['call', 'desktop_targets', '--session', path.join(dir, 'missing', 'session.json')], { DCM_URL: r.url, DCM_HTTP_BEARER: BEARER });
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, /cannot write the session file/);
+    assert.equal(r.http.sessions(), 0, 'no session is left behind');
   } finally {
     await r.close();
     fs.rmSync(dir, { recursive: true, force: true });

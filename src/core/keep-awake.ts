@@ -42,7 +42,7 @@ export interface KeepAwakeHost {
 }
 
 /** The session keep-awake writes under: its input goes through the same InputGate as every call. */
-const KEEP_AWAKE_SESSION: Session = { id: 'keep-awake', transport: 'internal', ceiling: new Set(['input']), close() {} };
+const KEEP_AWAKE_SESSION: Session = { id: 'keep-awake', transport: 'internal', ceiling: new Set(['input']), close: async () => {} };
 
 export class KeepAwakeImpl implements KeepAwake {
   /** How often the idle clock is read. Tests shorten it. */
@@ -57,6 +57,8 @@ export class KeepAwakeImpl implements KeepAwake {
   private lastSkip: string | null = null;
   private timer: NodeJS.Timeout | null = null;
   private hold: (() => void) | null = null;
+  /** The acquire in flight, shared by start and ticks: a slow connect never takes two holds. */
+  private holding_: Promise<boolean> | null = null;
   private ticking = false;
   private toggle = false;
   /** Bumped by every start and stop: a tick or a connect of an earlier run does nothing. */
@@ -133,16 +135,27 @@ export class KeepAwakeImpl implements KeepAwake {
   /** Holds the target's session (§6.6): without it, an interval near the idle linger reconnects every tick. */
   private async ensureHold(run: number): Promise<boolean> {
     if (this.hold && this.host.connected()) return true;
+    if (this.holding_) return this.holding_;
     // The old hold belongs to a connection that is gone; a new acquire connects again.
     this.releaseHold();
+    const p = (async () => {
+      try {
+        const release = await this.host.acquire(AbortSignal.any([AbortSignal.timeout(30_000), this.host.shutdownSignal]));
+        // Stopped meanwhile, or a hold exists already: this acquisition is not kept. (A restart
+        // keeps it: the new run wants the same hold.)
+        if (!this.enabled || this.hold) { release(); return this.hold !== null; }
+        this.hold = release;
+        return true;
+      } catch (e) {
+        if (run === this.run) this.lastSkip = `not connected: ${toControlError(e).body.situation}`;
+        return false;
+      }
+    })();
+    this.holding_ = p;
     try {
-      const release = await this.host.acquire(AbortSignal.any([AbortSignal.timeout(30_000), this.host.shutdownSignal]));
-      if (run !== this.run || !this.enabled) { release(); return false; }
-      this.hold = release;
-      return true;
-    } catch (e) {
-      if (run === this.run) this.lastSkip = `not connected: ${toControlError(e).body.situation}`;
-      return false;
+      return await p;
+    } finally {
+      if (this.holding_ === p) this.holding_ = null;
     }
   }
 

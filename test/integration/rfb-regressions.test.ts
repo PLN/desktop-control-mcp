@@ -192,3 +192,32 @@ test('security type None refused by SecurityResult is server_refused, not bad_pa
     await assert.rejects(openConn(m), (e: CodedError) => e.code === 'AUTH_FAILED' && e.cause_ === 'server_refused');
   } finally { await m.close(); }
 });
+
+test('a refresh cancelled after part of its answer: the delayed rest never satisfies the next refresh', async () => {
+  const W = 64, H = 48;
+  const top = { x: 0, y: 0, width: W, height: H / 2 };
+  const bottom = { x: 0, y: H / 2, width: W, height: H / 2 };
+  const m = await MockRfbServer.start({ width: W, height: H });
+  m.paint({ x: 0, y: 0, width: W, height: H }, [200, 0, 0]);
+  const c = await openConn(m);
+  try {
+    await c.capture({ maxAgeMs: 0 });
+    m.ignoreFull = true;                                                   // this server answers in pieces, by hand
+    const before = m.requests().length;
+    const ac = new AbortController();
+    const pending = c.capture({ maxAgeMs: 0 }, ac.signal);
+    await m.waitFor(() => m.requests().length > before);
+    const seq = c.seq;
+    await m.sendUpdate([{ kind: 'raw', rect: top }]);                      // the top half of the answer (red)
+    for (let i = 0; i < 100 && c.seq === seq; i++) await sleep(5);
+    const rest = await m.buildUpdateFor([{ kind: 'raw', rect: bottom }]);  // the bottom half, still red, delayed
+    ac.abort();
+    await assert.rejects(pending);
+    m.paint({ x: 0, y: 0, width: W, height: H }, [0, 200, 0]);            // the screen turns green
+    m.ignoreFull = false;
+    for (const s of m.sockets) s.held.push(rest);                          // the rest goes out before the next answer
+    const f = await c.capture({ maxAgeMs: 0, region: bottom });
+    assert.equal(f.freshness, 'refreshed');
+    assert.deepEqual(rgb(f.data, W, 10, H - 2), [0, 200, 0], 'the old bottom half did not complete the new refresh');
+  } finally { c.close(); await m.close(); }
+});

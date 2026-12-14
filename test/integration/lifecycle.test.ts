@@ -408,3 +408,37 @@ test('delayed move and button-down settling after reconnect do not leak position
     assert.deepEqual(runtime(h).gate.held(), [], 'no phantom button hold on generation 3');
   });
 });
+
+test('Shift+1 whose Digit1-down settles after a reconnect: Shift is released on the new connection, and the next Digit1 sends 1', async () => {
+  await withHarness({}, async (h) => {
+    ok(await h.call('desktop_screenshot', {}));
+    const held = holdWrites(h, (d) => isKey(d, true, XK.exclam));
+    const p = h.call('desktop_key', { key: 'Shift+1' });
+    await until(held.hit);
+    h.mock.kick();
+    await until(() => runtime(h).backend.session().state === 'disconnected');
+    ok(await h.call('desktop_screenshot', {}));                            // generation 2: reconnect cleanup has run
+    held.open();                                                           // generation 1's Digit1-down settles now
+    const e = errorOf(await p);
+    assert.equal(e.retryable, false);
+    await h.mock.waitFor(() => h.mock.keys().some((k) => !k.down && k.keysym === XK.Shift_L));     // released on generation 2
+    assert.deepEqual(runtime(h).pendingCleanup(), [], 'nothing waits for a third connection');
+    const before = h.mock.keys().length;
+    ok(await h.call('desktop_key', { key: 'Digit1' }));
+    await h.mock.waitFor(() => h.mock.keys().length >= before + 2);
+    assert.deepEqual(h.mock.keys().slice(before), [kd(XK.one), ku(XK.one)], 'Digit1 sent 1, not !');
+  });
+});
+
+test('a session closed while its screenshot is being encoded gets no frame store back', async () => {
+  await withHarness({}, async (h) => {
+    const s = h.openSession();
+    const frames = runtime(h).frames as unknown as { host: { noteEpoch(e: number): void }; store: { sessions: Map<string, unknown> } };
+    const noteEpoch = frames.host.noteEpoch;
+    frames.host.noteEpoch = (e) => { noteEpoch(e); void s.close(); }; // right after the capture, before the encode
+    const r = await h.call('desktop_screenshot', {}, s);
+    frames.host.noteEpoch = noteEpoch;
+    assert.equal(errorOf(r).code, 'SESSION_LOST');
+    assert.equal(frames.store.sessions.has(s.id), false, 'the closed session has no frames');
+  });
+});

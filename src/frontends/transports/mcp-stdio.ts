@@ -36,15 +36,15 @@ export const mcpStdio: AccessTransport<StdioConfig> = {
     let resolveEnded!: () => void;
     const ended = new Promise<void>((r) => { resolveEnded = r; });
     const transport = new StdioServerTransport(process.stdin, process.stdout);
-    let closed = false;
-    const finish = () => {
-      if (closed) return;
-      closed = true;
-      session?.close();
+    let closed: Promise<void> | null = null;
+    const finish = (): Promise<void> => {
+      if (closed) return closed;
+      closed = session?.close() ?? Promise.resolve();
       session = null;
       resolveEnded();
+      return closed;
     };
-    server.onclose = finish;
+    server.onclose = () => { void finish(); };
     // The SDK transport does not notice stdin ending by itself.
     const onEnd = () => { void server.close().finally(finish); };
     process.stdin.once('end', onEnd);
@@ -55,7 +55,7 @@ export const mcpStdio: AccessTransport<StdioConfig> = {
       async close() {
         process.stdin.off('end', onEnd);
         await server.close().catch(() => {});
-        finish();
+        await finish();
       },
     };
   },

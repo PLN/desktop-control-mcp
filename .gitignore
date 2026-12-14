@@ -7,3 +7,6 @@ dist/
 /build/
 /coverage/
 /THIRD-PARTY-NOTICES.txt
+# Local deployment files next to docker/compose.yaml: bearer, VNC passwords, the registry.
+/docker/secrets/
+/docker/targets.json

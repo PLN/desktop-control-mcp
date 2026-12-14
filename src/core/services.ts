@@ -3,7 +3,8 @@
 import type { Clock } from '../api/common.js';
 import type { ClipboardFacet, MediaFacet, MediaImage, MediaState, PowerAction, PowerFacet, PowerReading } from '../api/facets.js';
 import type { ClipboardService, KeyboardService, MediaService, PowerService } from '../api/services.js';
-import { err } from './errors.js';
+import { err, isControlError, override, toControlError } from './errors.js';
+import { parseCombo } from './keys/names.js';
 
 export const MAX_CLIPBOARD_CHARS = 256 * 1024;
 export const PASTE_SETTLE_MS = 75;
@@ -46,9 +47,21 @@ export class ClipboardServiceImpl implements ClipboardService {
   }
 
   async paste(text: string, opts: { lossy: boolean; pasteKey: string }, signal: AbortSignal): Promise<{ replaced: number }> {
+    // A paste key that is not a key is refused before the clipboard is touched.
+    parseCombo(opts.pasteKey);
     const r = await this.set(text, opts, signal);
-    await this.clock.sleep(PASTE_SETTLE_MS, signal);
-    await this.keyboard.press(opts.pasteKey, {}, signal);
+    // The clipboard was written: a failure from here on is never "not sent" and never retryable.
+    try {
+      await this.clock.sleep(PASTE_SETTLE_MS, signal);
+      await this.keyboard.press(opts.pasteKey, {}, signal);
+    } catch (e) {
+      const ce = isControlError(e) ? e : toControlError(e);
+      if (ce.body.input === 'unknown' || ce.body.input === 'sent') throw override(ce, { retryable: false });
+      throw override(ce, {
+        input: 'sent', retryable: false,
+        situation: `the clipboard was set, but the paste key was not sent: ${ce.body.situation}`,
+      });
+    }
     return r;
   }
 

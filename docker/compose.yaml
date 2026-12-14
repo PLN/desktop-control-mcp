@@ -3,6 +3,9 @@
 #   chmod 600 docker/secrets/dcm-http-bearer && sudo chown 1000 docker/secrets/dcm-http-bearer
 #   cp your-targets.json docker/targets.json
 #   docker compose -f docker/compose.yaml up -d
+# VNC passwords: one file per target in docker/secrets/ (mode 600, owned by uid 1000), mounted below
+# under /data/secrets/, and named in targets.json as "passwordFile": "/data/secrets/<target>-vnc".
+# docker/secrets/ and docker/targets.json are git-ignored: never commit them.
 # The container runs as uid 1000 (node) on a read-only root with every capability dropped.
 services:
   desktop-control-mcp:
@@ -24,6 +27,8 @@ services:
     volumes:
       - ./targets.json:/config/targets.json:ro
       - dcm-data:/data
+      # Per-target VNC password files, e.g. docker/secrets/lab-vnc -> /data/secrets/lab-vnc.
+      - ./secrets:/data/secrets:ro
     # Loopback only; put a TLS proxy in front, or set DCM_HTTP_TLS_CERT_FILE and DCM_HTTP_TLS_KEY_FILE.
     ports: ["127.0.0.1:8770:8770"]
     restart: unless-stopped

@@ -51,8 +51,12 @@ export interface Session {
   readonly ceiling: ReadonlySet<Gate>;
   /** Aborts when the session closes: its calls still queued or running are cancelled. */
   readonly signal?: AbortSignal;
-  /** Drops the session's frames and releases every key and button it holds (§4.2). */
-  close(): void;
+  /**
+   * Drops the session's frames and releases every key and button it holds (§4.2). Settles once the
+   * session's calls have ended and its held input was released or recorded; closing twice returns
+   * the same promise.
+   */
+  close(): Promise<void>;
 }
 
 export interface ToolRouter {
@@ -151,6 +155,11 @@ export interface ToolDefinition<A = any> {
   timeoutMs?(args: A, target: TargetHandle | null): number;
   readonly readOnly: boolean;
   readonly destructive?: boolean;
+  /**
+   * Checks that need no connection, run after the gates and before the router connects for an input
+   * call: a request refused here opens no connection and sends nothing.
+   */
+  preflight?(args: A, call: ToolCall): void;
   run(args: A, call: ToolCall): Promise<ToolResult>;
 }
 export interface ToolCall {

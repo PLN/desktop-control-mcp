@@ -11,9 +11,10 @@ export class SessionImpl implements Session {
   readonly ceiling: ReadonlySet<Gate>;
   readonly client: string | undefined;
   private closed = false;
+  private closing: Promise<void> | null = null;
   private readonly lifetime = new AbortController();
 
-  constructor(init: SessionInit, private readonly onClose: (s: SessionImpl) => void) {
+  constructor(init: SessionInit, private readonly onClose: (s: SessionImpl) => Promise<void>) {
     this.id = randomUUID().slice(0, 8);
     this.transport = init.transport;
     this.ceiling = new Set(init.ceiling);
@@ -24,10 +25,11 @@ export class SessionImpl implements Session {
 
   get signal(): AbortSignal { return this.lifetime.signal; }
 
-  close(): void {
-    if (this.closed) return;
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
     this.closed = true;
     this.lifetime.abort(err('SESSION_LOST', 'the session closed', { cause: 'session_closed', retryable: false }));
-    this.onClose(this);
+    this.closing = this.onClose(this).catch(() => {});
+    return this.closing;
   }
 }

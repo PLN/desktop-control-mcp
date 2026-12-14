@@ -1,9 +1,11 @@
 // `call <tool> [json]` (§9.1): one tool call as a client of a running mcp-http server. With
 // --session <file> consecutive invocations share one MCP session (a screenshot, then a click on its
 // frameId); without it the session is deleted on exit.
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
+import type { Redactor } from '../api/common.js';
 import { ConfigError } from '../core/errors.js';
 
 export interface HttpCallInput {
@@ -14,9 +16,13 @@ export interface HttpCallInput {
   sessionFile: string | undefined;
   json: boolean;
   out: (line: string) => void;
+  /** Diagnostics and notes beside the result (stderr): with --json, stdout carries the JSON only. */
+  err?: (line: string) => void;
   /** Writes the images of the result; returns the paths written. */
   writeImages?: (images: { mimeType: string; data: Uint8Array }[]) => Promise<string[]>;
   clientVersion: string;
+  /** Holds the bearer: scrubs what this client prints. */
+  redactor?: Redactor;
   /** Tests. */
   fetch?: typeof fetch;
   signal?: AbortSignal;
@@ -62,7 +68,6 @@ function removeSession(file: string): void {
 }
 
 class Client {
-  private nextId = 1;
   session: SessionState | null = null;
 
   constructor(private readonly o: HttpCallInput, private readonly doFetch: typeof fetch) {}
@@ -89,9 +94,12 @@ class Client {
     return res;
   }
 
-  /** The JSON-RPC response with this id, from a JSON body or an SSE stream. */
+  /**
+   * The JSON-RPC response with this id, from a JSON body or an SSE stream. Ids are random: several
+   * invocations may share one session at the same time, and the server answers by id.
+   */
   private async rpc(method: string, params: unknown): Promise<{ result: unknown; res: Response }> {
-    const id = this.nextId++;
+    const id = randomUUID();
     const res = await this.post({ jsonrpc: '2.0', id, method, params });
     const type = res.headers.get('content-type') ?? '';
     const text = await res.text();
@@ -149,26 +157,37 @@ export async function runCallHttp(o: HttpCallInput): Promise<number> {
       throw new ConfigError(`call: the arguments are not JSON: ${(e as Error).message}`);
     }
   }
+  const scrub = (s: string) => (o.redactor ? o.redactor.scrub(s) : s);
+  const errOut = o.err ?? ((line: string) => process.stderr.write(line + '\n'));
   const client = new Client(o, o.fetch ?? fetch);
+  /** A session this invocation opened is deleted again when it cannot be saved for the next one. */
+  const save = async (file: string): Promise<void> => {
+    try {
+      writeSession(file, client.session!);
+    } catch (e) {
+      await client.delete();
+      throw new CallFailure(`cannot write the session file ${file}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}; the new session was ended`);
+    }
+  };
   let result: McpToolResult;
   try {
     const saved = o.sessionFile ? readSession(o.sessionFile, o.url) : null;
     if (saved) client.session = saved;
     else await client.initialize();
-    if (o.sessionFile && !saved) writeSession(o.sessionFile, client.session!);
+    if (o.sessionFile && !saved) await save(o.sessionFile);
     try {
       result = await client.callTool(o.tool, args);
     } catch (e) {
       // A saved session the server no longer knows (restart, reaped, deleted): start a new one, once.
       if (!(e instanceof CallFailure && e.expired && saved)) throw e;
       await client.initialize();
-      writeSession(o.sessionFile!, client.session!);
+      await save(o.sessionFile!);
       result = await client.callTool(o.tool, args);
     }
   } catch (e) {
     if (e instanceof CallFailure) {
       if (o.sessionFile && e.expired) removeSession(o.sessionFile);
-      process.stderr.write(`call: ${e.message}\n`);
+      errOut(`call: ${scrub(e.message)}`);
       if (!o.sessionFile) await client.delete();
       return 1;
     }
@@ -177,13 +196,14 @@ export async function runCallHttp(o: HttpCallInput): Promise<number> {
   if (!o.sessionFile) await client.delete();
 
   const content = result.content ?? [];
-  if (o.json) o.out(JSON.stringify(result.structuredContent ?? {}, null, 2));
-  else o.out(content.filter((c): c is { type: 'text'; text: string } => c.type === 'text').map((c) => c.text).join('\n'));
+  if (o.json) o.out(scrub(JSON.stringify(result.structuredContent ?? {}, null, 2)));
+  else o.out(scrub(content.filter((c): c is { type: 'text'; text: string } => c.type === 'text').map((c) => c.text).join('\n')));
   const images = content
     .filter((c): c is { type: 'image'; data: string; mimeType: string } => c.type === 'image')
     .map((c) => ({ mimeType: c.mimeType, data: new Uint8Array(Buffer.from(c.data, 'base64')) }));
   if (images.length && o.writeImages) {
-    for (const p of await o.writeImages(images)) o.out(`wrote ${p}`);
+    // With --json, stdout is the JSON document and nothing else.
+    for (const p of await o.writeImages(images)) (o.json ? errOut : o.out)(`wrote ${p}`);
   }
   return result.isError ? 1 : 0;
 }

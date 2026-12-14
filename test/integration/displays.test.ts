@@ -113,3 +113,70 @@ test('a wide framebuffer with no layout gets a hint to configure displays', asyn
     await h.close();
   }
 });
+
+const HALVES = [
+  { id: 1, x: 0, y: 0, width: 160, height: 200, flags: 0 },
+  { id: 2, x: 160, y: 0, width: 160, height: 200, flags: 0 },
+];
+
+test('a same-size layout change during the capture that moves the display is FRAME_STALE, not pixels nobody re-read', async () => {
+  const h = await startHarness({ mock: { screens: HALVES } });
+  h.mock.edsOnFull = true;
+  try {
+    ok(await h.call('desktop_screenshot', {}));                            // d1 and d2 discovered
+    // The answer to the next refresh of d2 (x 160..320) reports d2 at x 80..320.
+    h.mock.screens = [{ id: 1, x: 0, y: 0, width: 80, height: 200, flags: 0 }, { id: 2, x: 80, y: 0, width: 240, height: 200, flags: 0 }];
+    const e = errorOf(await h.call('desktop_screenshot', { display: 'd2' }));
+    assert.equal(e.code, 'FRAME_STALE');
+    assert.equal(e.cause, 'layout_changed');
+    const again = ok(await h.call('desktop_screenshot', { display: 'd2' }));
+    assert.match(again.text, /display "d2" \(240x200\)/, 'the next screenshot shows the moved display');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a configured display that does not fit is DISPLAY_LAYOUT_MISMATCH even when the backend reports a screen of the same name', async () => {
+  const h = await startHarness({ mock: { screens: HALVES }, target: { displays: [{ name: 'd1', x: 0, y: 0, width: 640, height: 200 }] } });
+  h.mock.edsOnFull = true;
+  try {
+    ok(await h.call('desktop_screenshot', { display: 'all' }));
+    const e = errorOf(await h.call('desktop_screenshot', { display: 'd1' }));
+    assert.equal(e.code, 'DISPLAY_LAYOUT_MISMATCH');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a reported display can be named on the first call: d2 is looked up once the first frame brought the layout', async () => {
+  const h = await startHarness({ mock: { screens: HALVES } });
+  h.mock.edsOnFull = true;
+  try {
+    const r = ok(await h.call('desktop_screenshot', { display: 'd2' }));   // cold: nothing is known before connecting
+    assert.match(r.text, /display "d2" \(160x200\)/);
+    ok(await h.call('desktop_mouse_click', { x: 0, y: 0, frameId: (r.structured as { frameId: string }).frameId }));
+    assert.equal(h.mock.pointers().at(-1)!.x, 160);
+    assert.equal(errorOf(await h.call('desktop_screenshot', { display: 'd3' })).code, 'DISPLAY_UNKNOWN');
+  } finally {
+    await h.close();
+  }
+});
+
+test('desktop_status does not advertise a frame whose display layout has changed since', async () => {
+  const h = await startHarness();
+  try {
+    const shot = ok(await h.call('desktop_screenshot', {}));
+    ok(await h.call('desktop_mouse_move', { x: 40, y: 40 }));
+    const before = statusOf(ok(await h.call('desktop_status', {}))) as unknown as { pointerTrack: { frameId?: string } };
+    assert.equal(before.pointerTrack.frameId, (shot.structured as { frameId: string }).frameId);
+    h.mock.edsOnFull = true;                                               // the next answer reports two screens
+    h.mock.screens = HALVES;
+    errorOf(await h.call('desktop_screenshot', { region: { x: 0, y: 0, width: 10, height: 10 } }));
+    const after = statusOf(ok(await h.call('desktop_status', {}))) as unknown as { pointerTrack: { frameId?: string; position: unknown } };
+    assert.equal(after.pointerTrack.frameId, undefined, 'the old frame is stale: no frameId to click in');
+    assert.equal(after.pointerTrack.position, null);
+    assert.equal(errorOf(await h.call('desktop_mouse_click', { x: 1, y: 1 })).cause, 'layout_changed');
+  } finally {
+    await h.close();
+  }
+});

@@ -3,6 +3,7 @@ import type { Session, TargetHandle, ToolCall, ToolDefinition, ToolPack, ToolRes
 import type { PointerButton } from '../../api/facets.js';
 import type { Point } from '../../api/geometry.js';
 import type { FrameRecord, MoveOutcome, Shot, TargetStatus } from '../../api/services.js';
+import { sleep } from '../../core/clock.js';
 import { err, isControlError, override, toControlError } from '../../core/errors.js';
 import { isBlankRect } from '../../core/frames/pipeline.js';
 import { f, type Infer } from '../../core/schema.js';
@@ -103,9 +104,11 @@ const screenshotArgs = f.object({
 });
 type ScreenshotArgs = Infer<typeof screenshotArgs>;
 
-/** How long wake waits for a picture after its one key press (§6.5). */
+/** How long wake waits for a picture after its one key press, the final screenshot included (§6.5). */
 export const WAKE_WAIT_MS = 7000;
 const WAKE_POLL_MS = 500;
+/** Polling stops this long before the end of WAKE_WAIT_MS: the final screenshot's share. */
+const WAKE_FINAL_MS = 1500;
 const BLACK_NOTE = '\nThe picture is black: the display may be off, asleep, locked out or blanked.';
 
 function screenshotResult(name: string, shot: Shot, extra: Record<string, unknown> = {}, note = ''): ToolResult {
@@ -143,27 +146,39 @@ async function screenshotWithWake(t: TargetHandle, args: ScreenshotArgs, req: Re
   }
   const started = performance.now();
   const { sent } = await t.wake(call.signal);
-  return afterInput(true, async () => {
-    const view = shotRequest({ display: args.display, region: args.region, frameId: args.frameId });
+  // The key went out: from here every failure says so and is never retryable, since a retry would
+  // press it again (§4.2). Polling and the final screenshot share one WAKE_WAIT_MS budget.
+  try {
+    // Blankness is judged over the display, never over a zoomed region of it (§6.5).
+    const view = shotRequest({ display: first?.record.display ?? args.display });
+    const pollUntil = AbortSignal.any([call.signal, AbortSignal.timeout(WAKE_WAIT_MS - WAKE_FINAL_MS)]);
     let woke = false;
-    while (performance.now() - started < WAKE_WAIT_MS) {
-      await new Promise((r) => setTimeout(r, WAKE_POLL_MS));
-      if (call.signal.aborted) break;
+    while (!woke) {
       try {
-        const { image } = await t.frames.pixels(call.session, view, call.signal, { register: false });
-        if (!isBlankRect(image, { x: 0, y: 0, width: image.width, height: image.height })) { woke = true; break; }
+        await sleep(WAKE_POLL_MS, pollUntil);
+        const { image } = await t.frames.pixels(call.session, view, pollUntil, { register: false });
+        woke = !isBlankRect(image, { x: 0, y: 0, width: image.width, height: image.height });
       } catch (e) {
-        const ce = toControlError(e);
-        if (ce.body.code !== 'NO_PICTURE') throw e;
+        if (call.signal.aborted) throw e;
+        if (pollUntil.aborted) break;
+        if (toControlError(e).body.code !== 'NO_PICTURE') throw e;
       }
     }
-    const shot = await t.frames.shot(call.session, req, call.signal);
+    const left = Math.max(1, Math.round(WAKE_WAIT_MS - (performance.now() - started)));
+    const shot = await t.frames.shot(call.session, req, AbortSignal.any([call.signal, AbortSignal.timeout(left)]));
     const afterMs = Math.round(performance.now() - started);
     const note = woke
       ? `\nSent ${sent} once to wake the display; a picture arrived after ${(afterMs / 1000).toFixed(1)} s.`
-      : `\nSent ${sent} once to wake the display; the picture was still black after ${WAKE_WAIT_MS / 1000} s (the screen may be locked out or the display off).`;
+      : `\nSent ${sent} once to wake the display; the picture was still black after ${(afterMs / 1000).toFixed(1)} s (the screen may be locked out or the display off).`;
     return screenshotResult(t.name, shot, { wake: { sent, woke, afterMs } }, note);
-  });
+  } catch (e) {
+    const ce = toControlError(e);
+    throw override(ce, {
+      situation: `${sent} was sent once to wake the display, but no screenshot followed: ${ce.body.situation}`,
+      input: ce.body.input === 'unknown' ? 'unknown' : 'sent',
+      retryable: false,
+    });
+  }
 }
 
 function shotRequestFull(args: ScreenshotArgs) {
@@ -179,7 +194,8 @@ function shotRequestFull(args: ScreenshotArgs) {
 const desktopScreenshot: ToolDefinition<ScreenshotArgs> = {
   name: 'desktop_screenshot',
   description: `Take a screenshot of a display (or "all"). Returns the image and its frameId. ${COORDS} Use region to zoom into part of an earlier screenshot; wake: true wakes a sleeping display.`,
-  input: screenshotArgs, scope: 'target', needs: ['screen'], gates: [], stateless: true, readOnly: true,
+  // Not read-only: wake: true sends a key.
+  input: screenshotArgs, scope: 'target', needs: ['screen'], gates: [], stateless: true, readOnly: false,
   argGates: (args) => (args.wake ? ['input'] : []),
   // wake sends a key: the call then takes the InputGate and pauses keep-awake (§4.2, §6.6).
   sendsInput: (args) => args.wake === true,

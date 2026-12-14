@@ -198,6 +198,12 @@ export interface SignalFacet {
    * key press: five Shifts open Sticky Keys on Windows. Requires the input gate.
    */
   wake?(signal: AbortSignal): Promise<{ sent: string }>;
+  /**
+   * A wake that is one key press (F15 on VNC). The core presses it through the keyboard service, so
+   * it is released whatever happens and lands in the reconnect cleanup record when it cannot be.
+   * Used instead of wake() when set.
+   */
+  readonly wakeKey?: DomCode;
 }
 
 /* ---- displays ----------------------------------------------------------------------------- */

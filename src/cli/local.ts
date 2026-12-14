@@ -70,12 +70,14 @@ export async function runCallLocal(input: CallInput): Promise<number> {
     const body = toControlError(e).body;
     result = { text: formatError(body), structured: { error: body }, isError: true };
   } finally {
-    session.close();
+    await session.close();
   }
   if (input.json) out(JSON.stringify(result.structured ?? {}, null, 2));
   else out(result.text);
   if (result.images?.length && input.writeImages) {
-    for (const p of await input.writeImages(result)) out(`wrote ${p}`);
+    // With --json, stdout is the JSON document and nothing else.
+    const note = input.json ? (line: string) => process.stderr.write(line + '\n') : out;
+    for (const p of await input.writeImages(result)) note(`wrote ${p}`);
   }
   return result.isError ? 1 : 0;
 }

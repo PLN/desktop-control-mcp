@@ -26,6 +26,8 @@ export interface KeyboardHost {
   live(): AbortSignal;
   /** Keys whose release could not be written go to the reconnect cleanup record (§4.1). */
   unreleased(ids: readonly string[]): void;
+  /** Keys whose release was written after all: they leave the reconnect cleanup record. */
+  cleared?(ids: readonly string[]): void;
 }
 
 export class KeyboardServiceImpl implements KeyboardService {
@@ -59,7 +61,11 @@ export class KeyboardServiceImpl implements KeyboardService {
       failure = e;
     }
     // Release in reverse order, on a signal of its own: the call's signal may already be aborted.
-    const stuck = await this.release([...pressed].reverse(), live);
+    let stuck = await this.release([...pressed].reverse(), live);
+    // The connection was replaced while a key-down was settling: the newer connection has already
+    // run its reconnect cleanup, so what this call may have left down is released there now, before
+    // the input slot is given up (a Shift left in the key mapper would shift every later key).
+    if (stuck.length) stuck = await this.releaseOnNewer(stuck, live);
     if (stuck.length) {
       this.host.unreleased(stuck);
       throw unknownState(this.host.target, `could not release ${stuck.join(', ')}; they may still be held on the target`, stuck);
@@ -152,6 +158,30 @@ export class KeyboardServiceImpl implements KeyboardService {
         stuck.push(`key ${code}`);
       }
     }
+    return stuck;
+  }
+
+  /**
+   * Key-ups on the connection that replaced `was`, when there is one. Returns the ids still not
+   * released; the released ones leave the reconnect cleanup record.
+   */
+  private async releaseOnNewer(ids: readonly string[], was: AbortSignal): Promise<string[]> {
+    const current = this.host.live();
+    if (current === was || current.aborted) return [...ids];
+    const facet = this.facet();
+    const stuck: string[] = [];
+    const released: string[] = [];
+    for (const id of ids) {
+      const code = id.slice('key '.length) as DomCode;
+      if (current.aborted) { stuck.push(id); continue; }
+      try {
+        await facet.key({ code, down: false }, AbortSignal.any([cleanupSignal(), current]));
+        if (current.aborted) stuck.push(id); else released.push(id);
+      } catch {
+        stuck.push(id);
+      }
+    }
+    if (released.length) this.host.cleared?.(released);
     return stuck;
   }
 

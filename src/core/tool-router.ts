@@ -37,6 +37,8 @@ export class ToolRouterImpl implements ToolRouter {
   private readonly prompts: readonly PromptDefinition[];
   private readonly byName = new Map<string, ToolDefinition>();
   private readonly sessions = new Map<string, SessionImpl>();
+  /** Calls running per session, and who waits for them to end (a session that is closing). */
+  private readonly running = new Map<string, { n: number; idle: (() => void)[] }>();
   private readonly fleetHandle: FleetHandle;
   private closing = false;
   private readonly shutdownCtl = new AbortController();
@@ -67,10 +69,12 @@ export class ToolRouterImpl implements ToolRouter {
   }
 
   openSession(init: SessionInit): Session {
-    const s = new SessionImpl(init, (closed) => {
+    const s = new SessionImpl(init, async (closed) => {
       this.sessions.delete(closed.id);
       this.o.log.info('session closed', { session: closed.id, transport: closed.transport });
-      for (const rt of this.o.runtimes.values()) void rt.closeSession(closed.id);
+      // Its calls were aborted and finish their own releases; the session's holds are released
+      // behind them. Closing is done when both are.
+      await Promise.all([this.callsEnded(closed.id), ...[...this.o.runtimes.values()].map((rt) => rt.closeSession(closed.id))]);
     });
     this.sessions.set(s.id, s);
     this.o.log.info('session opened', { session: s.id, transport: s.transport, ceiling: [...s.ceiling], client: init.client });
@@ -95,6 +99,7 @@ export class ToolRouterImpl implements ToolRouter {
     let sendsInput = tool?.gates.includes('input') ?? false;
     let entered = false;
     this.inFlight++;
+    const ended = this.callStarted(session.id);
     try {
       if (this.closing) throw err('SESSION_LOST', 'the server is shutting down', { input: 'not_sent', retryable: false });
       if (!tool) {
@@ -115,6 +120,7 @@ export class ToolRouterImpl implements ToolRouter {
       const timeoutMs = tool.timeoutMs?.(parsed, runtime) ?? this.o.defaultTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
       // The call ends at its deadline, when the client cancels, when its session closes, or at shutdown.
       const callSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs), this.shutdownCtl.signal, ...(session.signal ? [session.signal] : [])]);
+      tool.preflight?.(parsed, { session, target: runtime, fleet: this.fleetHandle, signal: callSignal, log: this.o.log });
       let result: ToolResult;
       if (runtime && sendsInput) {
         // §4.2: TargetLock first, connectivity next (outside the gate), then the queue.
@@ -148,7 +154,27 @@ export class ToolRouterImpl implements ToolRouter {
       return { text: formatError(body), structured: { error: body }, isError: true };
     } finally {
       this.inFlight--;
+      ended();
     }
+  }
+
+  private callStarted(sessionId: string): () => void {
+    let r = this.running.get(sessionId);
+    if (!r) { r = { n: 0, idle: [] }; this.running.set(sessionId, r); }
+    r.n++;
+    const entry = r;
+    return () => {
+      if (--entry.n > 0) return;
+      this.running.delete(sessionId);
+      for (const w of entry.idle.splice(0)) w();
+    };
+  }
+
+  /** Settles when no call of this session is running. */
+  private callsEnded(sessionId: string): Promise<void> {
+    const r = this.running.get(sessionId);
+    if (!r) return Promise.resolve();
+    return new Promise((resolve) => { r.idle.push(resolve); });
   }
 
   /** Shutdown: no new calls; the ones in flight are aborted (their own cleanup still runs). */
@@ -179,8 +205,8 @@ export class ToolRouterImpl implements ToolRouter {
   }
 
   /** Closes every open session (shutdown). */
-  closeAll(): void {
-    for (const s of [...this.sessions.values()]) s.close();
+  closeAll(): Promise<void> {
+    return Promise.all([...this.sessions.values()].map((s) => s.close())).then(() => {});
   }
 
   private resolveTarget(raw: unknown): TargetRuntimeImpl {

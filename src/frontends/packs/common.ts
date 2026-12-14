@@ -65,8 +65,9 @@ export function shotRequest(a: { display?: string | undefined; region?: ShotRequ
 
 /**
  * observe (§6.5): after the action, wait the settle time (typing's drain first) and add a fresh
- * screenshot of the display this session is looking at. The action's own outcome stands whatever
- * happens here: a failed observation is reported beside it, never as a failed action.
+ * screenshot of the target's default display (or the display or region named in observe). The
+ * action's own outcome stands whatever happens here: a failed observation is reported beside it,
+ * never as a failed action.
  */
 export async function observeAfter(spec: ObserveSpec | undefined, t: TargetHandle, call: ToolCall, result: ToolResult, opts: { drainMs?: number } = {}): Promise<ToolResult> {
   if (spec === undefined || spec === false) return result;
@@ -75,12 +76,7 @@ export async function observeAfter(spec: ObserveSpec | undefined, t: TargetHandl
     const settle = o.delayMs ?? Math.max(MIN_SETTLE_MS, t.options.settleMs());
     const drain = Math.min(Math.max(0, opts.drainMs ?? 0), MAX_DRAIN_SETTLE_MS);
     await sleep(drain + settle, call.signal);
-    // The display this session last looked at, so its coordinates stay where the caller works.
-    const current = t.frames.defaultFrame(call.session);
-    const req = shotRequest({
-      display: o.display ?? (o.region ? undefined : current?.display),
-      region: o.region,
-    });
+    const req = shotRequest({ display: o.display, region: o.region });
     const shot = await t.frames.shot(call.session, req, call.signal);
     return {
       text: `${result.text}\n${shotLine(t.name, shot.record)}${shot.picture.state === 'blank' ? '\nThe picture is black: the display may be off, asleep, locked out or blanked.' : ''}`,

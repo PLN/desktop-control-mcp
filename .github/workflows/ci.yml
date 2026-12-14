@@ -44,7 +44,27 @@ jobs:
           docker run --rm -e DCM_TARGETS="$targets" "$img" tools | tee tools.txt
           grep -q desktop_read_text tools.txt   # tesseract was found: the OCR tools are listed
           docker run --rm --entrypoint tesseract "$img" --version
-          docker run --rm --entrypoint node "$img" -e "require('sharp')({ create: { width: 8, height: 8, channels: 3, background: '#336699' } }).png().toBuffer().then((b) => { if (b.length < 50) process.exit(1); console.log('sharp encode ok', b.length); })"
+          # sharp decodes what it encoded, and tesseract writes the TSV the OCR engine parses
+          docker run --rm -i --entrypoint node "$img" - <<'JS'
+          const sharp = require('sharp');
+          const { spawnSync } = require('node:child_process');
+          (async () => {
+            const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#336699' } }).png().toBuffer();
+            const { data, info } = await sharp(png).raw().toBuffer({ resolveWithObject: true });
+            if (info.width !== 8 || info.height !== 8 || info.channels !== 3) throw new Error('sharp decode: ' + JSON.stringify(info));
+            for (let i = 0; i < data.length; i += 3) if (data[i] !== 0x33 || data[i + 1] !== 0x66 || data[i + 2] !== 0x99) throw new Error('sharp decode: pixel ' + i / 3);
+            console.log('sharp encode and decode ok');
+            const page = await sharp({ create: { width: 200, height: 60, channels: 3, background: '#ffffff' } })
+              .composite([{ input: { create: { width: 120, height: 20, channels: 3, background: '#000000' } }, left: 40, top: 20 }]).png().toBuffer();
+            const r = spawnSync('tesseract', ['stdin', 'stdout', '-l', 'eng', '--psm', '6', 'tsv'], { input: page, encoding: 'utf8' });
+            if (r.status !== 0) throw new Error('tesseract: ' + (r.error ?? r.stderr));
+            const lines = r.stdout.trim().split('\n');
+            const header = lines[0].split('\t');
+            if (header.length !== 12 || header[0] !== 'level' || header[11] !== 'text') throw new Error('tesseract TSV header: ' + lines[0]);
+            if (!lines.slice(1).some((l) => l.split('\t').length === 12 && l.startsWith('1\t'))) throw new Error('tesseract TSV: no page row\n' + r.stdout);
+            console.log('tesseract TSV ok', lines.length, 'rows');
+          })().catch((e) => { console.error(e.message); process.exit(1); });
+          JS
           docker run --rm --entrypoint sh "$img" -c 'test -s /app/THIRD-PARTY-NOTICES.txt && ! command -v npm'
           bearer=$(head -c 30 /dev/urandom | base64 | tr '/+=' '___')
           docker run -d --name dcm --read-only --cap-drop ALL --security-opt no-new-privileges \

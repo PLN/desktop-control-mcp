@@ -97,7 +97,12 @@ export interface FramePipeline {
    * Stores a record that pixels() made with `register: false`, after the same staleness checks as
    * any other frame: FRAME_STALE or SESSION_LOST when the screen it addressed is gone.
    */
-  remember(record: FrameRecord): void;
+  remember(record: FrameRecord, session: Session): void;
+  /**
+   * The checks of a pixels() request that need no connection (OCR_REGION_TOO_LARGE for a rectangle
+   * known before connecting). Tools that connect before running call it first (§6.4).
+   */
+  preflight(session: Session, req: ShotRequest, opts: PixelsOptions): void;
   /** Image pixel to source pixel. Throws FRAME_UNKNOWN, FRAME_STALE or INVALID_ARGUMENT (outside the image). */
   toSource(session: Session, at: Point, frameId?: string): { source: Point; record: FrameRecord };
   rectToSource(session: Session, rect: Rect, frameId?: string): { source: Rect; record: FrameRecord };

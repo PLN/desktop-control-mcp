@@ -1,11 +1,11 @@
 // observe and wake (§6.5) against the mock.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { errorOf, ok, startHarness } from '../support/harness.js';
+import { errorOf, ok, sleep, startHarness } from '../support/harness.js';
 
 const F15 = 0xffcc;
 
-test('observe: after the settle time the action returns a screenshot of the display the caller is looking at', async () => {
+test('observe: after the settle time the action returns a new screenshot, which becomes the default frame', async () => {
   const h = await startHarness();
   try {
     const shot = ok(await h.call('desktop_screenshot', { maxWidth: 160 }));
@@ -77,6 +77,88 @@ test('wake needs input armed: refused as DISARMED without a key, while a plain s
     const plain = ok(await h.call('desktop_screenshot', {}));
     assert.match(plain.text, /The picture is black/);
     assert.equal(h.mock.keys().length, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('observe shows the target\'s default display, not the display last looked at (§6.5)', async () => {
+  const displays = [{ name: 'left', x: 0, y: 0, width: 160, height: 200 }, { name: 'right', x: 160, y: 0, width: 160, height: 200 }];
+  const h = await startHarness({ target: { displays, defaultDisplay: 'left' } });
+  try {
+    const left = ok(await h.call('desktop_screenshot', { display: 'left' }));
+    ok(await h.call('desktop_screenshot', { display: 'right' }));
+    const r = ok(await h.call('desktop_mouse_click', { x: 10, y: 10, frameId: (left.structured as { frameId: string }).frameId, observe: { delayMs: 0 } }));
+    assert.equal((r.structured as { observe: { display: string } }).observe.display, 'left');
+    const named = ok(await h.call('desktop_key', { key: 'a', observe: { delayMs: 0, display: 'right' } }));
+    assert.equal((named.structured as { observe: { display: string } }).observe.display, 'right', 'a display named in observe wins');
+  } finally {
+    await h.close();
+  }
+});
+
+test('wake: a black corner zoomed on a lit display is not a sleeping display; nothing is sent', async () => {
+  const h = await startHarness();
+  try {
+    h.mock.paint({ x: 0, y: 0, width: 16, height: 16 }, [0, 0, 0]);       // the rest is the lit test pattern
+    const shot = ok(await h.call('desktop_screenshot', {}));
+    const r = ok(await h.call('desktop_screenshot', { region: { x: 0, y: 0, width: 16, height: 16 }, frameId: (shot.structured as { frameId: string }).frameId, wake: true }));
+    const s = r.structured as { wake: { sent: null }; picture: string };
+    assert.equal(s.wake.sent, null);
+    assert.equal(s.picture, 'visible', 'blankness is judged over the display');
+    assert.equal(h.mock.keys().length, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('wake: once F15 went out, a stalled capture is an error that says it was sent and is not retryable, within 7 s', async () => {
+  const h = await startHarness();
+  try {
+    h.mock.paint({ x: 0, y: 0, width: 320, height: 200 }, [0, 0, 0]);
+    void h.mock.waitFor(() => h.mock.keys().some((k) => k.keysym === F15), 5000).then(() => { h.mock.ignoreFull = true; });
+    const t0 = Date.now();
+    const e = errorOf(await h.call('desktop_screenshot', { wake: true }));
+    assert.ok(Date.now() - t0 < 7500, `bounded by the wake budget (${Date.now() - t0} ms)`);
+    assert.equal(e.input, 'sent');
+    assert.equal(e.retryable, false, 'a retry would press F15 again');
+    assert.match(String(e.situation), /^F15 was sent once/);
+    assert.deepEqual(h.mock.keys(), [{ down: true, keysym: F15 }, { down: false, keysym: F15 }]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('wake: an F15-down that settles after the connection dropped is released on the next connection', async () => {
+  const h = await startHarness();
+  try {
+    h.mock.paint({ x: 0, y: 0, width: 320, height: 200 }, [0, 0, 0]);
+    ok(await h.call('desktop_screenshot', {}));
+    const rt = h.core.runtimes.get('lab')!;
+    const stream = (rt.backend as unknown as { conn: { stream: { write(d: Uint8Array): Promise<void> } } }).conn.stream;
+    const write = stream.write.bind(stream);
+    let open!: () => void;
+    const gate = new Promise<void>((r) => { open = r; });
+    let hit = false;
+    stream.write = async (d) => {
+      if (!(d[0] === 4 && d[1] === 1)) return write(d);
+      hit = true;
+      await gate;
+      try { await write(d); } catch { /* the connection is gone */ }
+    };
+    const p = h.call('desktop_screenshot', { wake: true });
+    for (let i = 0; i < 400 && !hit; i++) await sleep(5);
+    h.mock.kick();
+    for (let i = 0; i < 400 && rt.backend.session().state !== 'disconnected'; i++) await sleep(5);
+    open();                                                                // settles while disconnected
+    const e = errorOf(await p);
+    assert.notEqual(e.input, 'not_sent');
+    assert.deepEqual(rt.pendingCleanup(), ['key F15'], 'F15 waits for the next connection');
+    const before = h.mock.keys().length;
+    ok(await h.call('desktop_screenshot', {}));                            // reconnect: cleanup releases F15
+    assert.deepEqual(h.mock.keys().slice(before), [{ down: false, keysym: F15 }]);
+    assert.deepEqual(rt.pendingCleanup(), []);
+    assert.deepEqual((rt.backend as unknown as { mapper: { held(): string[] } }).mapper.held(), [], 'F15 is not left in the key mapper');
   } finally {
     await h.close();
   }

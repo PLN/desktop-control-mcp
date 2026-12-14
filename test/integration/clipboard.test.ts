@@ -91,3 +91,32 @@ test('clipboard tools need the clipboard gate: hidden without armClipboard, and 
     await g.close();
   }
 });
+
+test('desktop_paste: an invalid paste key is refused before the clipboard is touched', async () => {
+  const h = await startHarness({ target: { armClipboard: true } });
+  try {
+    const e = errorOf(await h.call('desktop_paste', { text: 'secret', pasteKey: 'Ctrl+Nope' }));
+    assert.equal(e.code, 'KEY_UNKNOWN');
+    assert.equal(e.input, 'not_sent');
+    assert.deepEqual(h.mock.cuts(), [], 'the remote clipboard was not changed');
+  } finally {
+    await h.close();
+  }
+});
+
+test('desktop_paste cancelled after the clipboard was set: sent, not retryable, and no paste key', async () => {
+  const h = await startHarness({ target: { armClipboard: true } });
+  try {
+    ok(await h.call('desktop_screenshot', {}));
+    const ac = new AbortController();
+    const p = h.core.router.callTool(h.session, 'desktop_paste', { text: 'hello' }, ac.signal);
+    await h.mock.waitFor(() => h.mock.cuts().length === 1);
+    ac.abort();                                                            // during the 75 ms settle
+    const e = errorOf(await p);
+    assert.equal(e.input, 'sent');
+    assert.equal(e.retryable, false);
+    assert.equal(h.mock.keys().length, 0);
+  } finally {
+    await h.close();
+  }
+});

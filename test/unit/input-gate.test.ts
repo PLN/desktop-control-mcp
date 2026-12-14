@@ -7,7 +7,7 @@ import { InputGateImpl } from '../../src/core/input-gate.js';
 import { silentLogger } from '../../src/core/log.js';
 import { TargetLockImpl } from '../../src/core/target-lock.js';
 
-const session = (id: string): Session => ({ id, transport: 'test', ceiling: new Set(['input']), close() {} });
+const session = (id: string): Session => ({ id, transport: 'test', ceiling: new Set(['input']), close: async () => {} });
 const signal = () => new AbortController().signal;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 

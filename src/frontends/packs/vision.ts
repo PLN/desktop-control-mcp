@@ -112,6 +112,12 @@ const desktopClickText: ToolDefinition<Infer<typeof clickTextArgs>> = {
   description: `Find words on the screen by text recognition and click their centre. When they appear more than once, the error lists the matches; pick one with nth. ${OBSERVE_HINT}`,
   input: clickTextArgs, scope: 'target', needs: ['screen', 'pointer', 'ocr'], gates: ['input'], stateless: false, readOnly: false,
   sendsInput: () => true,
+  // The rectangle to read is checked before the router connects for this input call (§6.4).
+  preflight(args, call) {
+    const t = need(call.target);
+    chooseLangs(t, call.fleet, args.langs);
+    t.frames.preflight(call.session, shotRequest(args), { maxPixels: call.fleet.ocr.maxPixels });
+  },
   async run(args, call) {
     const t = need(call.target);
     const { record, result, words } = await recognise(t, call, args, args.langs);
@@ -124,17 +130,18 @@ const desktopClickText: ToolDefinition<Infer<typeof clickTextArgs>> = {
         details: { text: seen, frameId: record.id },
       });
     }
+    // No executable next step: which match is meant is the caller's choice, and a ready-made click
+    // would have to repeat every argument (display, region, button, count) to land where intended.
+    // The text and details list each match with its nth, centre and frameId.
     if (args.nth !== undefined && args.nth > matches.length) {
       throw err('TEXT_AMBIGUOUS', `${JSON.stringify(args.text)} appears ${matches.length} times, so there is no match ${args.nth}; centres in pixels of frameId ${record.id}: ${matches.map(matchLine).join('; ')}`, {
         target: t.name, input: 'not_sent', cause: 'nth_out_of_range',
-        next: [{ tool: 'desktop_click_text', args: { target: t.name, text: args.text, nth: 1 } }],
         details: { frameId: record.id, matches },
       });
     }
     if (matches.length > 1 && args.nth === undefined) {
-      throw err('TEXT_AMBIGUOUS', `${JSON.stringify(args.text)} appears ${matches.length} times; centres in pixels of frameId ${record.id}: ${matches.map(matchLine).join('; ')}`, {
+      throw err('TEXT_AMBIGUOUS', `${JSON.stringify(args.text)} appears ${matches.length} times; repeat the call with nth to pick one; centres in pixels of frameId ${record.id}: ${matches.map(matchLine).join('; ')}`, {
         target: t.name, input: 'not_sent',
-        next: [{ tool: 'desktop_click_text', args: { target: t.name, text: args.text, nth: 1 } }],
         details: { frameId: record.id, matches },
       });
     }

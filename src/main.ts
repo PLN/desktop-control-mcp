@@ -104,10 +104,12 @@ async function main(argv: string[]): Promise<number> {
         if (!tool) throw new ConfigError('call: name a tool (desktop-control-mcp tools lists them)');
         const url = values.url ?? process.env.DCM_URL;
         if (!url) throw new ConfigError('call: name the server with --url or DCM_URL (for example http://127.0.0.1:8770/mcp), or use call --local');
-        const bearer = resolveBearer(process.env, new ProcessRedactor(), (m) => process.stderr.write(`${SERVER_NAME}: ${m}\n`), 'call');
+        // The redactor that registered the bearer also scrubs what this client prints.
+        const redactor = new ProcessRedactor();
+        const bearer = resolveBearer(process.env, redactor, (m) => process.stderr.write(`${SERVER_NAME}: ${redactor.scrub(m)}\n`), 'call');
         return runCallHttp({
           url, bearer: bearer.reveal(), tool, args, sessionFile: values.session, json: values.json ?? false, out,
-          writeImages: imageWriter(values.out), clientVersion: SERVER_VERSION,
+          writeImages: imageWriter(values.out), clientVersion: SERVER_VERSION, redactor,
         });
       }
       if (values.session || values.url) throw new ConfigError('call --local runs in this process: --url and --session do not apply');

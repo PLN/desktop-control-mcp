@@ -108,7 +108,7 @@ test('a plugin of another API version is refused at startup with a ConfigError',
   assert.throws(() => buildCore({ env: { DCM_TARGETS: '{"targets":{}}' }, backends: [v2] }), (e: unknown) => e instanceof ConfigError && /API version 2/.test((e as Error).message));
 });
 
-const session = (id: string): Session => ({ id, transport: 'test', ceiling: new Set(['input']), close() {} });
+const session = (id: string): Session => ({ id, transport: 'test', ceiling: new Set(['input']), close: async () => {} });
 function gate() {
   return new InputGateImpl({
     target: 't', clock: systemClock, log: silentLogger, lock: new TargetLockImpl('t', systemClock),

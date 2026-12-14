@@ -97,66 +97,93 @@ export async function waitFor(deps: WaitDeps, req: WaitRequest, signal: AbortSig
   const pollMs = deps.pollMs ?? WAIT_POLL_MS;
   const start = clock.now();
   const deadline = start + req.timeoutMs;
+  // The wait's own deadline reaches into every look: a stalled capture or a slow recognition ends at
+  // timeoutMs with WAIT_TIMEOUT, not at the tool deadline with a bare TIMEOUT.
+  const expiry = new AbortController();
+  const expiryTimer = setTimeout(() => expiry.abort(), Math.max(0, req.timeoutMs));
+  const look = AbortSignal.any([signal, expiry.signal]);
   let polls = 0;
   let recognitions = 0;
   let first: RawImage | null = null;
   let recognised: { image: RawImage; words: OcrWord[]; text: string } | null = null;
   let observation: Observation = { atMs: 0 };
+  let observed = false;
+  const timedOut = () => {
+    if (!observed) {
+      observation = { atMs: Math.round(clock.now() - start), error: { code: 'TIMEOUT', cause: 'deadline', situation: 'the first look had not finished at the deadline' } };
+    }
+    return err('WAIT_TIMEOUT', `${describe(c)} within ${req.timeoutMs} ms; ${summary(observation)}`, {
+      target: deps.target, retryable: true,
+      details: { timeoutMs: req.timeoutMs, polls, recognitions, lastObservation: observation },
+    });
+  };
 
-  for (;;) {
-    const lookStarted = clock.now();
-    polls++;
-    try {
-      const { image, record } = await frames.pixels(session, req.view, signal, { register: false, ...(needsOcr ? { maxPixels: deps.ocr.maxPixels } : {}) });
-      const atMs = Math.round(clock.now() - start);
-      if (c.kind === 'changed') {
-        if (!first) {
-          first = image;
-          observation = { atMs, diff: { count: 0, of: 0, method: deps.fidelity, changed: false } };
+  try {
+    for (;;) {
+      const lookStarted = clock.now();
+      polls++;
+      try {
+        const { image, record } = await frames.pixels(session, req.view, look, { register: false, ...(needsOcr ? { maxPixels: deps.ocr.maxPixels } : {}) });
+        if (c.kind === 'changed') {
+          const atMs = Math.round(clock.now() - start);
+          if (!first) {
+            first = image;
+            observation = { atMs, diff: { count: 0, of: 0, method: deps.fidelity, changed: false } };
+          } else {
+            const d = compareFrames(first, image, deps.fidelity);
+            observation = { atMs, diff: { count: d.count, of: d.of, method: d.method, changed: d.changed } };
+            if (d.changed) return { afterMs: atMs, polls, recognitions, observation };
+          }
+        } else if (c.kind === 'picture') {
+          const atMs = Math.round(clock.now() - start);
+          const blank = isBlankRect(image, { x: 0, y: 0, width: image.width, height: image.height });
+          observation = { atMs, picture: blank ? 'blank' : 'visible' };
+          if (!blank) return { afterMs: atMs, polls, recognitions, observation };
         } else {
-          const d = compareFrames(first, image, deps.fidelity);
-          observation = { atMs, diff: { count: d.count, of: d.of, method: d.method, changed: d.changed } };
-          if (d.changed) return { afterMs: atMs, polls, recognitions, observation };
-        }
-      } else if (c.kind === 'picture') {
-        const blank = isBlankRect(image, { x: 0, y: 0, width: image.width, height: image.height });
-        observation = { atMs, picture: blank ? 'blank' : 'visible' };
-        if (!blank) return { afterMs: atMs, polls, recognitions, observation };
-      } else {
-        if (!recognised || !samePicture(recognised.image, image)) {
-          const r = await deps.ocr.recognize(image, req.langs?.length ? { langs: req.langs } : {}, signal);
-          recognitions++;
-          const words = req.minConf !== undefined ? r.words.filter((w) => w.conf >= req.minConf!) : r.words;
-          recognised = { image, words, text: r.text };
-        }
-        const matches = findPhrase(recognised.words, c.phrase);
-        observation = { atMs, text: recognised.text.slice(0, OBSERVATION_TEXT_CHARS), matches: matches.length };
-        if (c.kind === 'gone' && matches.length === 0) return { afterMs: atMs, polls, recognitions, observation };
-        if (c.kind === 'text' && matches.length > 0) {
-          // The words were read from this rectangle as it still looks: its record makes them clickable.
-          try {
-            frames.remember(record);
-            return { afterMs: atMs, polls, recognitions, observation, matches, record };
-          } catch (e) {
-            observation = { ...observation, error: pick(toControlError(e).body) };
+          if (!recognised || !samePicture(recognised.image, image)) {
+            const r = await deps.ocr.recognize(image, req.langs?.length ? { langs: req.langs } : {}, look);
+            recognitions++;
+            const words = req.minConf !== undefined ? r.words.filter((w) => w.conf >= req.minConf!) : r.words;
+            recognised = { image, words, text: r.text };
+          }
+          // Measured once the recognition is done: the condition holds from then, not from the capture.
+          const atMs = Math.round(clock.now() - start);
+          const matches = findPhrase(recognised.words, c.phrase);
+          observation = { atMs, text: recognised.text.slice(0, OBSERVATION_TEXT_CHARS), matches: matches.length };
+          if (c.kind === 'gone' && matches.length === 0) return { afterMs: atMs, polls, recognitions, observation };
+          if (c.kind === 'text' && matches.length > 0) {
+            // The words were read from this rectangle as it still looks: its record makes them clickable.
+            try {
+              frames.remember(record, session);
+              return { afterMs: atMs, polls, recognitions, observation, matches, record };
+            } catch (e) {
+              observation = { ...observation, error: pick(toControlError(e).body) };
+            }
           }
         }
+        observed = true;
+      } catch (e) {
+        if (signal.aborted) throw e;
+        if (expiry.signal.aborted) throw timedOut();
+        const body = toControlError(e).body;
+        if (!transient(body)) throw e;
+        observation = { atMs: Math.round(clock.now() - start), error: pick(body) };
+        observed = true;
       }
-    } catch (e) {
-      if (signal.aborted) throw e;
-      const body = toControlError(e).body;
-      if (!transient(body)) throw e;
-      observation = { atMs: Math.round(clock.now() - start), error: pick(body) };
+      const now = clock.now();
+      if (now >= deadline || expiry.signal.aborted) throw timedOut();
+      const wait = Math.min(Math.max(0, pollMs - (now - lookStarted)), deadline - now);
+      if (wait > 0) {
+        try {
+          await clock.sleep(wait, look);
+        } catch (e) {
+          if (signal.aborted) throw e;
+          throw timedOut();
+        }
+      }
     }
-    const now = clock.now();
-    if (now >= deadline) {
-      throw err('WAIT_TIMEOUT', `${describe(c)} within ${req.timeoutMs} ms; ${summary(observation)}`, {
-        target: deps.target, retryable: true,
-        details: { timeoutMs: req.timeoutMs, polls, recognitions, lastObservation: observation },
-      });
-    }
-    const wait = Math.min(Math.max(0, pollMs - (now - lookStarted)), deadline - now);
-    if (wait > 0) await clock.sleep(wait, signal);
+  } finally {
+    clearTimeout(expiryTimer);
   }
 }
 

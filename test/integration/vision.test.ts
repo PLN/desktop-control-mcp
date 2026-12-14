@@ -157,3 +157,56 @@ test('without OCR: read_text and click_text are not listed; wait_for text is OCR
     await h.close();
   }
 });
+
+test('TEXT_AMBIGUOUS on the right display offers no ready-made click that would land elsewhere', () => withOcr(async (h) => {
+  h.mock.paint({ x: 180, y: 20, width: 40, height: 12 }, BLUE);
+  h.mock.paint({ x: 180, y: 120, width: 40, height: 12 }, BLUE2);
+  const r = await h.call('desktop_click_text', { text: 'Save', display: 'right', button: 'right' });
+  const e = errorOf(r);
+  assert.equal(e.code, 'TEXT_AMBIGUOUS');
+  assert.equal(e.next, undefined, 'the caller picks nth with its own arguments');
+  assert.match(r.text, /1\. "Save" at \(40, 26\); 2\. "Save" at \(40, 126\)/);
+  assert.equal(h.mock.pointers().length, 0, 'nothing was sent');
+}, { displays: [{ name: 'left', x: 0, y: 0, width: 160, height: 200 }, { name: 'right', x: 160, y: 0, width: 160, height: 200 }], defaultDisplay: 'left' }));
+
+test('click_text on a display too large to read is refused before the router connects', () => withOcr(async (h) => {
+  const e = errorOf(await h.call('desktop_click_text', { text: 'File' }));
+  assert.equal(e.code, 'OCR_REGION_TOO_LARGE');
+  assert.equal(e.input, 'not_sent');
+  assert.equal(h.mock.connections, 0, 'no connection was opened');
+}, { displays: [{ name: 'main', x: 0, y: 0, width: 320, height: 200 }], defaultDisplay: 'main' }, new FakeOcr(10_000)));
+
+/** A recognizer that takes its time, and stops when told to. */
+class SlowOcr extends FakeOcr {
+  override async recognize(image: Parameters<FakeOcr['recognize']>[0], opts: { langs?: readonly string[] }, signal?: AbortSignal): ReturnType<FakeOcr['recognize']> {
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(resolve, 3000);
+      signal?.addEventListener('abort', () => { clearTimeout(t); reject(signal.reason); }, { once: true });
+    });
+    return super.recognize(image, opts);
+  }
+}
+
+test('wait_for keeps its own deadline: a slow recognition ends at timeoutMs with WAIT_TIMEOUT', () => withOcr(async (h) => {
+  const t0 = Date.now();
+  const r = await h.call('desktop_wait_for', { text: 'Done', timeoutMs: 1000 });
+  const e = errorOf(r);
+  assert.equal(e.code, 'WAIT_TIMEOUT');
+  assert.ok(Date.now() - t0 < 2000, `ended near its deadline (${Date.now() - t0} ms), not when the recognition finished`);
+  assert.ok((e.details as { lastObservation?: unknown }).lastObservation);
+}, {}, new SlowOcr()));
+
+test('wait_for on a target whose first frame never comes: WAIT_TIMEOUT with the last observation, at timeoutMs', async () => {
+  const h = await startHarness();
+  h.mock.ignoreFull = true;
+  try {
+    const t0 = Date.now();
+    const e = errorOf(await h.call('desktop_wait_for', { changed: true, timeoutMs: 1000 }));
+    assert.equal(e.code, 'WAIT_TIMEOUT');
+    assert.ok(Date.now() - t0 < 2000, `${Date.now() - t0} ms`);
+    const last = (e.details as { lastObservation: { error?: { code: string } } }).lastObservation;
+    assert.equal(last.error?.code, 'TIMEOUT');
+  } finally {
+    await h.close();
+  }
+});
