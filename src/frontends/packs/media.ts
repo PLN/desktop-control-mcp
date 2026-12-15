@@ -63,7 +63,10 @@ const desktopMediaEject: ToolDefinition<Infer<typeof ejectArgs>> = {
 };
 
 function describe(s: MediaState): string {
-  return s.image ? `${s.slot} holds ${s.image.name}${s.image.id !== s.image.name ? ` (${s.image.id})` : ''}` : `${s.slot} is empty`;
+  if (!s.image) return `${s.slot} is empty`;
+  const name = `${s.image.name}${s.image.id !== s.image.name ? ` (${s.image.id})` : ''}`;
+  // A drive that is not connected holds nothing the machine can see, whatever image is still selected.
+  return s.connected ? `${s.slot} holds ${name}` : `${s.slot} is disconnected (last selected: ${name})`;
 }
 
 export const mediaPack: ToolPack = {

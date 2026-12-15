@@ -192,11 +192,17 @@ export interface SimOptions {
   latencyHintMs?: number;
   hints?: RelativeHints;
   seed?: number;
+  /**
+   * An absolute USB HID pointer behind a capture device (§5.7): a move to commanded viewport pixel c
+   * puts the hotspot at viewport pixel a × c + b, clamped to the union of the monitors. The pointer is
+   * then absolute-only and 'calibratable'.
+   */
+  absolute?: { ax: number; bx: number; ay: number; by: number };
 }
 
 export interface SimEvent {
   t: number;
-  kind: 'rel' | 'button' | 'scroll' | 'capture' | 'person' | 'resize';
+  kind: 'rel' | 'abs' | 'button' | 'scroll' | 'capture' | 'person' | 'resize';
   dx?: number;
   dy?: number;
   mask: number;
@@ -237,6 +243,12 @@ export class SimDesktop implements TargetBackend {
   onCapture: ((n: number) => void) | null = null;
   /** The relative report (counted while a button is down) that throws. */
   failRelativeWhileDown: number | null = null;
+  /**
+   * Absolute mode: called with the move count (from 1) and the hotspot the move would give (desktop
+   * coordinates); returns where it lands instead (a corrupted sample), or nothing.
+   */
+  onAbsolute: ((n: number, to: Point) => Point | void) | null = null;
+  absCount = 0;
   /** Called before every button event is applied; may throw to fail it. */
   onButton: ((b: PointerButton, down: boolean) => void) | null = null;
   /** Overrides the caret's blink: true shows it, false hides it, null blinks with its period. */
@@ -295,10 +307,12 @@ export class SimDesktop implements TargetBackend {
       capture: async (req, signal) => this.capture(req.maxAgeMs, signal),
     };
     const hints = opts.hints ?? { maxDelta: 127, minIntervalMs: 4, cruiseDelta: 24 };
+    const motion: Partial<PointerFacet> = opts.absolute
+      ? { moveAbsolute: async (to, signal) => this.absoluteMove(to, signal), absoluteAccuracy: 'calibratable' }
+      : { moveRelative: async (by, signal) => this.relative(by, signal), relative: hints };
     const pointer: PointerFacet = {
-      mode: () => ({ native: ['relative'], switchable: [], switchCost: 'free' }),
-      moveRelative: async (by, signal) => this.relative(by, signal),
-      relative: hints,
+      mode: () => ({ native: [opts.absolute ? 'absolute' : 'relative'], switchable: [], switchCost: 'free' }),
+      ...motion,
       buttons: ['left', 'middle', 'right'],
       button: async (b, down) => this.button(b, down),
       scroll: async (by) => { this.advance(); this.record('scroll', { dy: by.dy }); },
@@ -463,6 +477,26 @@ export class SimDesktop implements TargetBackend {
     }
     this.dirtySinceCapture = true;
     this.record('rel', { dx: by.dx, dy: by.dy });
+  }
+
+  /** Absolute mode: commanded viewport pixels through the device's affine response (§5.7). */
+  private async absoluteMove(to: Point, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) throw signal.reason;
+    if (this.state.state !== 'connected') throw err('SESSION_LOST', 'sim: not connected', { input: 'not_sent' });
+    const m = this.opts.absolute!;
+    this.advance();
+    const v = this.viewport;
+    let p: Point = { x: v.x + m.ax * to.x + m.bx, y: v.y + m.ay * to.y + m.by };
+    p = this.onAbsolute?.(++this.absCount, p) ?? p;
+    const xs = this.monitors.flatMap((r) => [r.x, r.x + r.width - 1]);
+    const ys = this.monitors.flatMap((r) => [r.y, r.y + r.height - 1]);
+    this.x = Math.min(Math.max(p.x, Math.min(...xs)), Math.max(...xs));
+    this.y = Math.min(Math.max(p.y, Math.min(...ys)), Math.max(...ys));
+    this.history.push({ t: this.clock.now(), x: this.x, y: this.y });
+    if (this.history.length > 4000) this.history.splice(0, 2000);
+    this.noteHover();
+    this.dirtySinceCapture = true;
+    this.record('abs', { dx: to.x, dy: to.y });
   }
 
   private async button(b: PointerButton, down: boolean): Promise<void> {
@@ -639,12 +673,14 @@ export interface SimHarnessOptions extends SimOptions {
 }
 
 export const SIM_CAPABILITIES: readonly Capability[] = ['screen', 'pointer', 'pointer.relative'];
+export const SIM_ABSOLUTE_CAPABILITIES: readonly Capability[] = ['screen', 'pointer', 'pointer.calibratable'];
 
 export function startSim(o: SimHarnessOptions = {}): SimHarness {
   const clock = new VirtualClock();
   const sim = new SimDesktop(o, clock);
+  const caps = o.absolute ? SIM_ABSOLUTE_CAPABILITIES : SIM_CAPABILITIES;
   const plugin: BackendPlugin<object> = {
-    id: 'sim', apiVersion: 1, parseConfig: () => ({}), declaredCapabilities: () => SIM_CAPABILITIES, create: () => sim,
+    id: 'sim', apiVersion: 1, parseConfig: () => ({}), declaredCapabilities: () => caps, create: () => sim,
   };
   const config: TargetConfig = {
     backend: 'sim', armInput: true, armClipboard: false, armMedia: false, armPower: false, keyboardLayout: 'en-US',
@@ -654,7 +690,7 @@ export function startSim(o: SimHarnessOptions = {}): SimHarness {
     ...(o.adjacentMonitors ? { adjacentMonitors: o.adjacentMonitors } : {}),
   };
   const entry: RegistryTarget = {
-    name: 'sim', config, plugin, backendConfig: {}, capabilities: new Set(SIM_CAPABILITIES), arm: new Set(['input']), transport: 'test',
+    name: 'sim', config, plugin, backendConfig: {}, capabilities: new Set(caps), arm: new Set(['input']), transport: 'test',
   };
   const redactor = new ProcessRedactor();
   const runtime = new TargetRuntimeImpl(entry, sim, { clock, log: silentLogger, redactor, limitInputPixels: 1e8 });

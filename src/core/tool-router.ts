@@ -130,7 +130,9 @@ export class ToolRouterImpl implements ToolRouter {
         const inputDone = runtime.inputCallStarted();
         let release: (() => void) | null = null;
         try {
-          release = await runtime.acquire(callSignal);
+          // pointer.mode with allowModeSwitch is enforced for input calls only, and not for the call that
+          // sets the mode itself (§5.2).
+          release = await runtime.acquire(callSignal, { enforcePointerMode: tool.name !== 'desktop_pointer_mode' });
           // Input is bound to the connection it was admitted on: a lost connection cancels it.
           const opSignal = AbortSignal.any([callSignal, runtime.live()]);
           const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, signal: opSignal, log: this.o.log };

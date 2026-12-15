@@ -8,7 +8,7 @@ import type { PointerButton, PointerMode, PointerModeState } from '../api/facets
 import type { Session, TargetHandle, TargetOptions } from '../api/frontend.js';
 import type { DomCode } from '../api/keys.js';
 import type { TargetStatus } from '../api/services.js';
-import { abortedError, err, toControlError, type ControlError } from './errors.js';
+import { abortedError, err, override, toControlError, type ControlError } from './errors.js';
 import { FramePipelineImpl } from './frames/pipeline.js';
 import { InputGateImpl, type ReleaseResult } from './input-gate.js';
 import { KeepAwakeImpl } from './keep-awake.js';
@@ -27,6 +27,13 @@ export const AUTH_FAILURE_HOLD_MS = 30_000;
 export const PROBE_CACHE_MS = 5000;
 /** Releasing held input at shutdown, waiting for a running input call included, takes at most this long. */
 export const SHUTDOWN_BUDGET_MS = 2000;
+/** Of that budget, what waiting for queued text leaves for the releases. */
+const SHUTDOWN_RELEASE_RESERVE_MS = 500;
+/**
+ * A pointer mode switch may re-enumerate a USB device, and the remote side may take seconds to report
+ * the new mode (kvmd: up to 10 s after the request, each read bounded on its own).
+ */
+export const MODE_SWITCH_BUDGET_MS = 30_000;
 
 /** Marks the one retry of a read, which may connect inside the backoff window its first attempt opened. */
 const readRetry = new AsyncLocalStorage<TargetRuntimeImpl>();
@@ -75,6 +82,9 @@ export class TargetRuntimeImpl implements TargetHandle {
   private inputCalls = 0;
   private lastInputCallEnd_: number | null = null;
   private shutdownDone: Promise<void> | null = null;
+  /** The connection generation whose pointer mode preference was enforced (§5.2), and the run doing it. */
+  private modeEnforcedGen = 0;
+  private enforcing: Promise<void> | null = null;
   private readonly shutdownCtl = new AbortController();
   /** Aborts when the current connection is lost: input of one connection is never sent on the next. */
   private liveCtl: AbortController;
@@ -112,6 +122,7 @@ export class TargetRuntimeImpl implements TargetHandle {
       target: this.name, clock, layout: LAYOUTS.get(this.config.keyboardLayout)!, gate: this.gate,
       keyboard: () => backend.facets.keyboard, unreleased, cleared,
       live: () => this.liveCtl.signal,
+      pendingKeys: () => [...this.cleanupRecord].filter((id) => id.startsWith('key ')),
     });
     this.pointer = new PointerAdapterImpl({
       target: this.name, clock, config: this.config.pointer, gate: this.gate,
@@ -224,18 +235,31 @@ export class TargetRuntimeImpl implements TargetHandle {
    * release is called. Always called outside the InputGate (§4.2). Nobody gets past a connect, or
    * the reconnect cleanup that belongs to it, before both have finished.
    */
-  async acquire(signal: AbortSignal): Promise<() => void> {
+  async acquire(signal: AbortSignal, opts: { enforcePointerMode?: boolean } = {}): Promise<() => void> {
     if (this.shuttingDown) throw err('SESSION_LOST', 'the server is shutting down', { target: this.name, input: 'not_sent', retryable: false });
     if (signal.aborted) throw abortedError(signal, 'the call was cancelled before it connected', { target: this.name, input: 'not_sent' });
-    const now = this.deps.clock.now();
-    if (this.authFailure && now < this.authFailure.until) {
-      throw withRetry(this.authFailure.error, Math.ceil(this.authFailure.until - now));
-    }
-    if (this.connecting || this.backend.session().state !== 'connected') {
-      if (!this.connecting && this.backoff && now < this.backoff.until && readRetry.getStore() !== this) {
-        throw withRetry(this.backoff.error, Math.ceil(this.backoff.until - now));
+    // A disruptive pointer mode switch may cost the connection: then it is made again, once.
+    for (let attempt = 0; ; attempt++) {
+      const now = this.deps.clock.now();
+      if (this.authFailure && now < this.authFailure.until) {
+        throw withRetry(this.authFailure.error, Math.ceil(this.authFailure.until - now));
       }
-      await raceSignal(this.connectShared(), signal);
+      if (this.connecting || this.backend.session().state !== 'connected') {
+        if (!this.connecting && this.backoff && now < this.backoff.until && readRetry.getStore() !== this && attempt === 0) {
+          throw withRetry(this.backoff.error, Math.ceil(this.backoff.until - now));
+        }
+        await raceSignal(this.connectShared(), signal);
+      }
+      // pointer.mode is enforced only for calls that may send input: a look never switches a device (§5.2).
+      if (!opts.enforcePointerMode || this.modeEnforcedGen === this.gen) break;
+      // null: nothing to switch, decided at once; the call keeps its place among the calls admitted with it.
+      const enforcing = this.enforcePointerMode();
+      if (!enforcing) break;
+      await raceSignal(enforcing, signal);
+      if (!this.connecting && this.backend.session().state === 'connected') break;
+      if (attempt >= 1) {
+        throw err('SESSION_LOST', 'the connection to the target was lost while the pointer mode was being set', { target: this.name, input: 'not_sent', retryable: true });
+      }
     }
     if (this.shuttingDown) throw err('SESSION_LOST', 'the server is shutting down', { target: this.name, input: 'not_sent', retryable: false });
     this.holders++;
@@ -247,6 +271,60 @@ export class TargetRuntimeImpl implements TargetHandle {
       this.holders--;
       if (this.holders === 0) this.startLinger();
     };
+  }
+
+  /**
+   * pointer.mode with allowModeSwitch (§5.2): once per connection, when the device is in the other mode
+   * and can be switched, the switch runs as a transition that refuses held input (§4.2). An explicit
+   * desktop_pointer_mode later on the same connection is not undone. A refusal because input is held
+   * is tried again at the next acquire; any other failure is logged and not repeated on this connection.
+   * Never throws: the pointer works in either mode, the adapter routes by the mode it finds.
+   */
+  private enforcePointerMode(): Promise<void> | null {
+    if (this.enforcing) return this.enforcing;
+    const gen = this.gen;
+    const pref = this.config.pointer.mode;
+    const facet = this.backend.facets.pointer;
+    // Defence in depth: a target not armed for input never has its device switched.
+    if (!this.entry.arm.has('input')) return null;
+    if (!this.config.pointer.allowModeSwitch || pref === 'auto' || !facet?.setMode) {
+      this.modeEnforcedGen = gen;
+      return null;
+    }
+    const m = facet.mode();
+    if (m.native.includes(pref) || !m.switchable.includes(pref)) {
+      this.modeEnforcedGen = gen;
+      return null;
+    }
+    let p!: Promise<void>;
+    p = (async () => {
+      await Promise.resolve();          // this.enforcing is set before anything below can run
+      let done = true;
+      try {
+        const m = facet.mode();
+        if (m.native.includes(pref) || !m.switchable.includes(pref)) return;
+        await this.gate.transition(`pointer mode ${pref} (pointer.mode)`, async () => {
+          if (facet.mode().native.includes(pref)) return;
+          await facet.setMode!(pref, AbortSignal.any([AbortSignal.timeout(Math.max(this.config.connectTimeoutMs, MODE_SWITCH_BUDGET_MS)), this.shutdownCtl.signal]));
+          this.pointer.invalidate();
+          this.log.info('pointer mode switched to the configured preference', { target: this.name, mode: pref, switchCost: facet.mode().switchCost });
+        }, { maxWaitMs: this.config.inputQueueWaitMs, held: 'refuse' });
+      } catch (e) {
+        const ce = toControlError(e, this.deps.redactor);
+        if (ce.body.code === 'INPUT_HELD') done = false;
+        this.log.warn('could not switch the pointer to the configured mode', { target: this.name, mode: pref, code: ce.body.code, situation: ce.body.situation });
+      } finally {
+        if (done && this.gen === gen) this.modeEnforcedGen = gen;
+        if (this.enforcing === p) this.enforcing = null;
+      }
+    })();
+    this.enforcing = p;
+    return p;
+  }
+
+  /** BackendHost.transition: a backend's own session step, queued like any transition (§4.2, §8.3). */
+  backendTransition<T>(name: string, fn: () => Promise<T>, opts: { held: 'release' | 'refuse'; signal?: AbortSignal }): Promise<T> {
+    return this.gate.transition(name, fn, { maxWaitMs: this.config.inputQueueWaitMs, held: opts.held, ...(opts.signal ? { signal: opts.signal } : {}) });
   }
 
   /** Connect, new generation, reconnect cleanup: one shared promise that callers wait for as a whole. */
@@ -383,6 +461,8 @@ export class TargetRuntimeImpl implements TargetHandle {
       if (this.holders > 0 || this.connecting || this.linger || this.backend.session().state !== 'connected') return;
       if (this.gate.held().length > 0) { this.startLinger(); return; }
       await this.backend.disconnect('idle');
+      // The next connection starts without a position or an absolute map; status says so now.
+      this.pointer.invalidate();
     }, { maxWaitMs: 30_000, held: 'keep' })
       .catch((e: unknown) => this.log.warn('idle disconnect failed', { target: this.name, error: e }));
   }
@@ -443,18 +523,42 @@ export class TargetRuntimeImpl implements TargetHandle {
     return out;
   }
 
-  async setPointerMode(mode: PointerMode, signal: AbortSignal): Promise<PointerModeState> {
+  pointerMode(): PointerModeState | null {
+    return this.backend.facets.pointer?.mode() ?? null;
+  }
+
+  /**
+   * desktop_pointer_mode (§9.2): a switch as a transition that refuses held input (§4.2). Already in
+   * that mode: nothing is sent. Afterwards the pointer track and an affine map are unknown; the gains
+   * of the other mode are kept apart (§4.2 table).
+   */
+  async setPointerMode(mode: PointerMode, signal: AbortSignal): Promise<{ state: PointerModeState; changed: boolean }> {
     const facet = this.backend.facets.pointer;
-    if (!facet?.setMode || !facet.mode().switchable.includes(mode)) {
-      throw err('CAPABILITY_UNAVAILABLE', `the pointer mode of this target cannot be switched to ${mode}`, { target: this.name, cause: 'no_facet', input: 'not_sent' });
+    if (!facet?.setMode) {
+      throw err('CAPABILITY_UNAVAILABLE', 'the pointer mode of this target cannot be switched by this server', { target: this.name, cause: 'no_facet', input: 'not_sent' });
     }
     const release = await this.acquire(signal);
     try {
+      // The mode may have been switched on the remote side (kvmd's web UI): read it again first.
+      let before: PointerModeState;
+      try {
+        before = facet.refreshMode ? await facet.refreshMode(AbortSignal.any([signal, this.shutdownCtl.signal])) : facet.mode();
+      } catch (e) {
+        throw override(toControlError(e, this.deps.redactor), { input: 'not_sent' });
+      }
+      if (before.native.includes(mode)) return { state: before, changed: false };
+      if (!before.switchable.includes(mode)) {
+        throw err('CAPABILITY_UNAVAILABLE', `the pointer of this target cannot be switched to ${mode} (it offers ${before.switchable.length ? before.switchable.join(', ') : 'no other mode'})`, {
+          target: this.name, cause: 'no_facet', input: 'not_sent',
+        });
+      }
       return await this.gate.transition(`pointer mode ${mode}`, async () => {
-        await facet.setMode!(mode, signal);
+        if (facet.mode().native.includes(mode)) return { state: facet.mode(), changed: false };
+        await facet.setMode!(mode, AbortSignal.any([signal, this.shutdownCtl.signal]));
         this.pointer.invalidate();
-        return facet.mode();
-      }, { maxWaitMs: this.config.inputQueueWaitMs, held: 'refuse' });
+        this.log.info('pointer mode switched', { target: this.name, mode, switchCost: before.switchCost });
+        return { state: facet.mode(), changed: true };
+      }, { maxWaitMs: this.config.inputQueueWaitMs, held: 'refuse', signal });
     } finally {
       release();
     }
@@ -478,10 +582,12 @@ export class TargetRuntimeImpl implements TargetHandle {
       const deadline = this.deps.clock.now() + SHUTDOWN_BUDGET_MS;
       const left = () => Math.max(1, Math.round(deadline - this.deps.clock.now()));
       try {
-        if (this.backend.session().state === 'connected' && (this.gate.busy() || this.gate.held().length > 0)) {
+        // Text still replaying on the remote side (kvmd print) is waited for too, within the budget;
+        // a part of it is kept for the releases.
+        if (this.backend.session().state === 'connected' && (this.gate.busy() || this.gate.held().length > 0 || this.gate.drainRemainingMs() > 0)) {
           await this.gate.transition('shutdown', async () => {
             if (this.gate.held().length > 0) await this.gate.releaseNow(() => true, 'shutdown', left());
-          }, { maxWaitMs: left(), held: 'keep' });
+          }, { maxWaitMs: left(), held: 'keep', signal: AbortSignal.timeout(left()), drainDeadline: deadline - SHUTDOWN_RELEASE_RESERVE_MS });
         }
       } catch (e) {
         this.log.warn('could not release held input at shutdown', { target: this.name, error: e });

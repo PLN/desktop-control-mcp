@@ -1,7 +1,7 @@
 // The pointer track: where the adapter believes the hotspot is, and how sure it is (§5.1), with the
 // per-profile gains of a relative device (§5.4).
 import type { Point } from '../../api/geometry.js';
-import type { AxisGain, Confidence, PointerTrack } from '../../api/services.js';
+import type { AffineMap, AxisGain, Confidence, PointerTrack } from '../../api/services.js';
 
 /** Gains are bounded to this range, in pixels per count (§5.4). */
 export const GAIN_MIN = 0.1;
@@ -113,6 +113,20 @@ export class PointerTrackState {
 
   set(pos: Point | null, confidence: Confidence, at: number, generation: number, epoch: number, uncertaintyPx: number | null): void {
     this.t = { ...this.t, pos: pos ? { ...pos } : null, confidence, uncertaintyPx, at, generation, epoch };
+  }
+
+  /**
+   * The position and the last command are no longer current (calibration moved the pointer without
+   * them); unlike invalidate(), the gains and the absolute map are kept.
+   */
+  clearPosition(): void {
+    this.t = { ...this.t, pos: null, confidence: 'unknown', uncertaintyPx: null };
+    this.command = null;
+  }
+
+  /** A calibrated absolute map (§5.7); a resize, reconnect or mode switch discards it (invalidate). */
+  setAbsMap(map: AffineMap | null): void {
+    this.t = { ...this.t, absMap: map ? { ...map, reachable: { ...map.reachable } } : null };
   }
 
   /** A reconnect or a resize: the position becomes unknown. Gains are kept with their count reset to 1. */

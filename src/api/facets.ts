@@ -109,6 +109,11 @@ export interface RelativeHints { maxDelta: number; minIntervalMs: number; cruise
 
 export interface PointerFacet {
   mode(): PointerModeState;
+  /**
+   * Reads the mode from the remote side again, when it can change there without this server (kvmd's
+   * mouse output switched in its web UI). Absent: mode() is always current.
+   */
+  refreshMode?(signal: AbortSignal): Promise<PointerModeState>;
   setMode?(mode: PointerMode, signal: AbortSignal): Promise<void>;
   /** Source pixels of the current framebuffer. Present when 'absolute' can ever be native. */
   moveAbsolute?(to: Point, signal: AbortSignal): Promise<void>;
@@ -121,6 +126,11 @@ export interface PointerFacet {
    * POINTER_POSITION_UNKNOWN until a position is known; it never substitutes one (§8.1.6).
    */
   button(button: PointerButton, down: boolean, signal: AbortSignal): Promise<void>;
+  /**
+   * true when every move carries the full button mask (an RFB PointerEvent), so a move written after a
+   * failed release also releases that button. Absent or false: buttons are separate events (kvmd).
+   */
+  readonly buttonsFollowMove?: boolean;
   /** Wheel detents. Positive dy scrolls down, positive dx scrolls right. */
   scroll(by: Delta, signal: AbortSignal): Promise<void>;
   readonly scrollAxes: 'vertical' | 'both';

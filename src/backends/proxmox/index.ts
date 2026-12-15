@@ -128,6 +128,8 @@ export class ProxmoxTargetBackend implements TargetBackend {
       scroll: (by, signal) => this.scroll(by, signal),
       // QEMU's horizontal wheel over VNC is unverified on the PVE versions in use: vertical only.
       scrollAxes: 'vertical',
+      // RFB PointerEvent carries the whole button mask with every move.
+      buttonsFollowMove: true,
       absoluteAccuracy: 'exact',
       // A hardware cursor plane may keep the cursor out of the framebuffer (V11).
       cursorVisibility: (): CursorVisibility => 'unknown',

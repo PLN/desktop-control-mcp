@@ -351,4 +351,6 @@ export interface TargetStatus {
   transport: string;
   media?: MediaState | { error: string };
   power?: PowerReading | { unavailable: string };   // "ATX is not wired on this PiKVM"
+  /** What the backend's passive probe adds in words (§4.4): mouse output, stream session, ATX wiring. */
+  notes?: string[];
 }

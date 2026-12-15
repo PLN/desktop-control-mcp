@@ -49,13 +49,13 @@ export class WebSocketOpenError extends RfbError {
 }
 
 /** What the dispatcher saw of the upgrade request: undici's WebSocket reports neither to its caller. */
-interface UpgradeCapture { status?: number; statusText?: string; error?: unknown }
+export interface UpgradeCapture { status?: number; statusText?: string; error?: unknown }
 
 /**
  * The caller's dispatcher with an interceptor on the upgrade request that records the HTTP status of
  * a refused upgrade and the transport error (TLS verification, pin) of a failed one.
  */
-function capturing(dispatcher: Dispatcher, cap: UpgradeCapture): Dispatcher {
+export function capturing(dispatcher: Dispatcher, cap: UpgradeCapture): Dispatcher {
   return dispatcher.compose((dispatch) => (opts, handler) => dispatch(opts, opts.upgrade ? captureHandler(handler, cap) : handler));
 }
 

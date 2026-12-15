@@ -188,8 +188,13 @@ export interface TargetHandle {
   readonly lock: TargetLock;                   // §4.3
   /** Settings of this target that tools need to choose their own behaviour. */
   readonly options: TargetOptions;
-  /** A session transition (§4.2), never a side effect of a move. */
-  setPointerMode(mode: PointerMode, signal: AbortSignal): Promise<PointerModeState>;
+  /** The pointer's mode as the backend knows it now; null without a pointer. */
+  pointerMode(): PointerModeState | null;
+  /**
+   * A session transition (§4.2), never a side effect of a move. The mode is read from the remote side
+   * first; `changed` is false when it was already in that mode and nothing was sent.
+   */
+  setPointerMode(mode: PointerMode, signal: AbortSignal): Promise<{ state: PointerModeState; changed: boolean }>;
   /**
    * One harmless key press that wakes a sleeping display (SignalFacet.wake, §6.5). The caller holds
    * the InputGate slot. CAPABILITY_UNAVAILABLE when the target has no wake.

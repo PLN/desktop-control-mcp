@@ -5,6 +5,7 @@ import type { Logger } from './api/common.js';
 import type { AccessTransport, RunningTransport, ToolPack } from './api/frontend.js';
 import type { SecretSpec } from './api/backend.js';
 import type { OcrService } from './api/services.js';
+import { pikvmBackend } from './backends/pikvm/index.js';
 import { proxmoxBackend } from './backends/proxmox/index.js';
 import { vncBackend } from './backends/vnc/index.js';
 import { systemClock } from './core/clock.js';
@@ -34,7 +35,7 @@ export const SERVER_VERSION = '0.1.0';
 /** 7680 x 4320: the largest framebuffer the server accepts unless DCM_MAX_FRAMEBUFFER_PIXELS says otherwise. */
 export const DEFAULT_MAX_FRAMEBUFFER_PIXELS = 33_177_600;
 
-export const builtinBackends: readonly BackendPlugin<any>[] = [vncBackend, proxmoxBackend];
+export const builtinBackends: readonly BackendPlugin<any>[] = [vncBackend, proxmoxBackend, pikvmBackend];
 export const builtinTransports: readonly AccessTransport<any>[] = [mcpHttp, mcpStdio];
 export const builtinPacks: readonly ToolPack[] = [corePack, visionPack, keepAwakePack, clipboardPack, powerPack, mediaPack, calibrationPack, guidesPack];
 
@@ -125,13 +126,21 @@ function build(opts: CoreOptions, logging: Logging): Core {
     const tlog = log.child({ target: entry.name });
     const layout = LAYOUTS.get(entry.config.keyboardLayout);
     if (!layout) throw new ConfigError(`targets.${entry.name}.keyboardLayout: unknown layout "${entry.config.keyboardLayout}"`);
+    // The backend is created before its runtime; its transitions reach the runtime once it exists.
+    let runtime: TargetRuntimeImpl | null = null;
     const backend = entry.plugin.create(entry.backendConfig, {
       target: entry.name, log: tlog, clock: systemClock, redactor,
       images: { decode: (data) => decodeImage(data, maxPixels) },
       limits: { maxFramebufferPixels: maxPixels },
       layout,
+      transition: (name, fn, o) => {
+        if (!runtime) throw new Error('a backend asked for a transition before its runtime existed');
+        return runtime.backendTransition(name, fn, o);
+      },
+      inputDrainMs: () => runtime?.gate.drainRemainingMs() ?? 0,
     });
-    runtimes.set(entry.name, new TargetRuntimeImpl(entry, backend, { clock: systemClock, log: tlog, redactor, limitInputPixels: maxPixels }));
+    runtime = new TargetRuntimeImpl(entry, backend, { clock: systemClock, log: tlog, redactor, limitInputPixels: maxPixels });
+    runtimes.set(entry.name, runtime);
   }
   const router = new ToolRouterImpl({
     registry, runtimes, packs, log, redactor, clock: systemClock, defaultTimeoutMs: toolTimeout,

@@ -1,4 +1,5 @@
 // InputGate (§4.2): FIFO ordering of input calls and transitions per target, held input with owners.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Clock, Logger } from '../api/common.js';
 import type { Session } from '../api/frontend.js';
 import type { HeldInput, TargetLock } from '../api/services.js';
@@ -22,7 +23,7 @@ export interface InputGate {
    * A session transition, queued in the same FIFO as calls: it runs when nothing is in flight and
    * the drain time has passed. With input held it either releases it first or fails with INPUT_HELD.
    */
-  transition<T>(name: string, fn: () => Promise<T>, opts: { maxWaitMs: number; held: 'release' | 'refuse' | 'keep'; signal?: AbortSignal }): Promise<T>;
+  transition<T>(name: string, fn: () => Promise<T>, opts: { maxWaitMs: number; held: 'release' | 'refuse' | 'keep'; signal?: AbortSignal; drainDeadline?: number }): Promise<T>;
   /** Timestamps of this server's own last keyboard and pointer input, for status and keep-awake. */
   lastInput(): { keyboard: number | null; pointer: number | null };
 }
@@ -57,6 +58,9 @@ export interface InputGateOptions {
   sweepIntervalMs?: number;
 }
 
+/** The slot an input call or transition occupies, while its function runs (see InputGateImpl.inSlot). */
+interface Slot { active: boolean }
+
 interface Waiter {
   name: string;
   resolve: () => void;
@@ -74,6 +78,13 @@ export class InputGateImpl implements InputGate {
   private closed = false;
   /** Resolved each time the running call or transition leaves its slot. */
   private leaveWaiters: (() => void)[] = [];
+  /**
+   * Marks the async work of the call or transition that holds the slot. A transition requested from
+   * inside it (a capture that opens the kvmd stream session during a jog, a mode switch by the tool
+   * that holds the slot) runs at once instead of queueing behind its own caller, which would never
+   * leave. The mark goes inactive when the slot is left, so a timer started inside it queues normally.
+   */
+  private readonly slot = new AsyncLocalStorage<Slot>();
 
   constructor(private readonly o: InputGateOptions) {}
 
@@ -91,32 +102,58 @@ export class InputGateImpl implements InputGate {
           target: this.o.target, input: 'not_sent', retryable: true,
         });
       }
-      return await fn();
+      return await this.inSlotRun(fn);
     } finally {
       this.touch(session.id);
       this.leave();
     }
   }
 
-  /** held 'keep': fn decides what to do with held input. */
-  async transition<T>(name: string, fn: () => Promise<T>, opts: { maxWaitMs: number; held: 'release' | 'refuse' | 'keep'; signal?: AbortSignal }): Promise<T> {
+  /**
+   * held 'keep': fn decides what to do with held input. Requested from inside the slot of a running
+   * call or transition, it runs there at once: nothing else is in flight, and queueing behind its own
+   * caller would never end. The drain time and the held-input rule apply all the same.
+   */
+  async transition<T>(name: string, fn: () => Promise<T>, opts: { maxWaitMs: number; held: 'release' | 'refuse' | 'keep'; signal?: AbortSignal; drainDeadline?: number }): Promise<T> {
+    if (this.inSlot()) return this.transitionBody(name, fn, opts);
     await this.enter(`transition ${name}`, opts.maxWaitMs, opts.signal);
     try {
-      const drain = this.drainRemainingMs();
-      if (drain > 0) await this.o.clock.sleep(drain);
-      if (this.holds.size > 0 && opts.held !== 'keep') {
-        if (opts.held === 'refuse') {
-          throw err('INPUT_HELD', `input is held on the target (${[...this.holds.keys()].join(', ')}); release it first`, {
-            target: this.o.target,
-            next: [{ tool: 'desktop_release_all', args: { target: this.o.target } }],
-            details: { held: this.held() },
-          });
-        }
-        await this.releaseLocked([...this.holds.keys()], `before ${name}`);
-      }
-      return await fn();
+      return await this.inSlotRun(() => this.transitionBody(name, fn, opts));
     } finally {
       this.leave();
+    }
+  }
+
+  private async transitionBody<T>(name: string, fn: () => Promise<T>, opts: { held: 'release' | 'refuse' | 'keep'; signal?: AbortSignal; drainDeadline?: number }): Promise<T> {
+    // drainDeadline (Clock.now() time): wait for queued input at most until then (shutdown's budget).
+    const cap = opts.drainDeadline !== undefined ? Math.max(0, opts.drainDeadline - this.o.clock.now()) : Infinity;
+    const drain = Math.min(this.drainRemainingMs(), cap);
+    if (drain > 0) await this.o.clock.sleep(drain, opts.signal);
+    if (this.holds.size > 0 && opts.held !== 'keep') {
+      if (opts.held === 'refuse') {
+        throw err('INPUT_HELD', `input is held on the target (${[...this.holds.keys()].join(', ')}), and ${name} would drop it; release it first`, {
+          target: this.o.target,
+          input: 'not_sent',
+          next: [{ tool: 'desktop_release_all', args: { target: this.o.target } }],
+          details: { held: this.held(), transition: name },
+        });
+      }
+      await this.releaseLocked([...this.holds.keys()], `before ${name}`);
+    }
+    return fn();
+  }
+
+  /** True inside the function of the call or transition that holds the slot now. */
+  inSlot(): boolean {
+    return this.slot.getStore()?.active === true;
+  }
+
+  private async inSlotRun<T>(fn: () => Promise<T>): Promise<T> {
+    const mark: Slot = { active: true };
+    try {
+      return await this.slot.run(mark, fn);
+    } finally {
+      mark.active = false;
     }
   }
 
@@ -130,7 +167,7 @@ export class InputGateImpl implements InputGate {
     await this.enter(`release (${reason})`, maxWaitMs, undefined);
     try {
       const ids = [...this.holds.values()].filter(pred).map((h) => h.id);
-      return await this.releaseLocked(ids, reason, opts.budgetMs);
+      return await this.inSlotRun(() => this.releaseLocked(ids, reason, opts.budgetMs));
     } finally {
       this.leave();
     }

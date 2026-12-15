@@ -94,6 +94,18 @@ const GUIDES: readonly Guide[] = [
     ].join('\n'),
   },
   {
+    name: 'kvm-pointer-and-stream',
+    description: 'KVM appliances (PiKVM): calibration, pointer mode and the stream session',
+    applies: (fleet) => anyTarget(fleet, (t) => t.capabilities.has('pointer.calibratable') || t.capabilities.has('pointer.switchable')),
+    body: () => [
+      'A KVM appliance sends a USB mouse to the machine. In absolute mode its range may not match the captured picture (scalers, overscan, and above all a host with several monitors, where it spans the whole desktop). desktop_status shows absoluteMap "uncalibrated" until desktop_pointer_calibrate has measured it; until then a click assumes the range matches the picture.',
+      'After calibration a point the device cannot reach is refused (POINTER_ABSOLUTE_UNAVAILABLE, cause "outside_device_range") instead of clicking somewhere else. A resize, a reconnect or a mode switch forgets the calibration.',
+      'desktop_pointer_mode switches between absolute and relative. It is disruptive: the host sees a new USB mouse, and the pointer position is forgotten. Use relative for software that reads raw mouse movement or firmware without tablet support; absolute otherwise.',
+      'The appliance captures the screen only while this server keeps a stream session open; the first screenshot opens it and it closes when unused. Opening or closing it makes the appliance release all keys and buttons, so it is refused (INPUT_HELD) while a key or button is held: release first.',
+      'No picture with "display_asleep": the host has the keyboard attached; desktop_screenshot { wake: true } presses one harmless key. "host_off": the host sees no keyboard or mouse; nothing is sent.',
+    ].join('\n'),
+  },
+  {
     name: 'bios-and-boot-menus',
     description: 'Firmware setup and boot menus before an operating system runs',
     applies: (fleet) => anyTarget(fleet, (t) => t.capabilities.has('power')),

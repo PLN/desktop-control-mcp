@@ -1,18 +1,20 @@
 // The pointer adapter (§5): routing, native absolute moves, synthesised nudges, the inner margin,
 // buttons, scrolling and drags (Phase 1); the relative closed loop with the jog fix, translation,
-// bounded recovery, gain calibration and translated drags (Phase 2b). Affine calibration is Phase 3.
+// bounded recovery, gain calibration and translated drags (Phase 2b); the affine map of a calibratable
+// absolute device (Phase 3, §5.7).
 import type { Clock } from '../../api/common.js';
 import type { CaptureRequest, PointerButton, PointerFacet, RawFrame } from '../../api/facets.js';
 import type { Session } from '../../api/frontend.js';
 import type { Delta, Point, Size } from '../../api/geometry.js';
-import type { CalibrationReport, MoveOutcome, MoveRequest, NudgeRequest, PointerAdapter, PointerTrack, TargetLock } from '../../api/services.js';
+import type { AffineMap, CalibrationReport, MoveOutcome, MoveRequest, NudgeRequest, PointerAdapter, PointerTrack, TargetLock } from '../../api/services.js';
 import { cleanupSignal } from '../clock.js';
 import { err, isControlError, override, toControlError, type ControlError } from '../errors.js';
 import { notSent, partial, releaseFailed, unknownState } from '../keys/service.js';
 import type { InputGateImpl } from '../input-gate.js';
 import type { PointerConfig, TargetConfig } from '../registry.js';
+import { calibrateAffine, inRect, toDevice } from './affine.js';
 import { calibrateRelative } from './calibrate.js';
-import { clampToInnerMargin, clampToViewport } from './margin.js';
+import { clampToInnerMargin, clampToRect, clampToViewport } from './margin.js';
 import { locateCursor } from './recovery.js';
 import { routeMove, routeNudge } from './route.js';
 import { applyDelta, synthesisBase } from './synthesize.js';
@@ -122,19 +124,77 @@ export class PointerAdapterImpl implements PointerAdapter {
   }
 
   async moveTo(req: MoveRequest, signal: AbortSignal): Promise<MoveOutcome> {
+    return this.moveWith(await this.freshFacet(signal), req, signal);
+  }
+
+  /**
+   * The facet, with its mode read from the remote side first where it can change there (kvmd's mouse
+   * output switched in its web UI): every logical operation routes by the mode the device has now.
+   */
+  private async freshFacet(signal: AbortSignal): Promise<PointerFacet> {
     const facet = this.facet();
+    if (facet.refreshMode) {
+      try {
+        await facet.refreshMode(this.sig(signal));
+      } catch (e) {
+        throw override(toControlError(e), { input: 'not_sent' });
+      }
+    }
+    return facet;
+  }
+
+  private async moveWith(facet: PointerFacet, req: MoveRequest, signal: AbortSignal): Promise<MoveOutcome> {
     const route = routeMove(facet.mode(), this.host.config.mode);
     if (route === 'translated-relative') return this.relative(() => this.translatedMove(req, this.sig(signal)));
     const size = this.viewport();
-    const to = req.purpose === 'automated' ? clampToInnerMargin(req.to, size) : clampToViewport(req.to, size);
-    await this.sendAbsolute(facet, to, this.sig(signal));
+    const map = this.absMap(facet);
+    const to = this.absoluteTarget(req.to, req.purpose, size, map);
+    await this.sendAbsolute(facet, to, this.sig(signal), map);
     // Notes never carry source pixels: the caller only knows image pixels of a frame.
     const notes = to.x !== req.to.x || to.y !== req.to.y ? [req.purpose === 'automated' ? 'clamped to the inner margin of the screen' : 'clamped to the edge of the screen'] : [];
-    return { path: 'native-absolute', position: to, confidence: 'commanded', uncertaintyPx: 0, notes };
+    notes.push(...this.mapNotes(facet, map));
+    return { path: 'native-absolute', position: to, confidence: 'commanded', uncertaintyPx: map ? map.residualPx : 0, notes };
+  }
+
+  /**
+   * The calibrated map of a calibratable absolute device, when one is stored for this framebuffer
+   * epoch (§5.7). null: exact devices, and calibratable ones not calibrated (identity assumed).
+   */
+  private absMap(facet: PointerFacet): AffineMap | null {
+    if ((facet.absoluteAccuracy ?? 'exact') !== 'calibratable') return null;
+    const m = this.trackState.get().absMap;
+    return m && m.epoch === this.host.epoch() ? m : null;
+  }
+
+  /**
+   * Where an absolute move goes, in picture pixels. With a map, a destination the device range cannot
+   * reach is refused, not clamped to somewhere else (§5.7); automated moves stay inside both the inner
+   * margin and the reachable part.
+   */
+  private absoluteTarget(want: Point, purpose: 'user' | 'automated', size: Size, map: AffineMap | null): Point {
+    if (!map) return purpose === 'automated' ? clampToInnerMargin(want, size) : clampToViewport(want, size);
+    if (purpose === 'automated') return clampToRect(clampToInnerMargin(want, size), map.reachable);
+    const to = clampToViewport(want, size);
+    if (!inRect(to, map.reachable)) throw this.outsideRange(map);
+    return to;
+  }
+
+  private outsideRange(map: AffineMap): ControlError {
+    const r = map.reachable;
+    return err('POINTER_ABSOLUTE_UNAVAILABLE', 'that point is outside the part of the screen the absolute device can reach (its range maps onto a larger desktop or a smaller area); nothing was sent', {
+      target: this.host.target, cause: 'outside_device_range', input: 'not_sent', retryable: false,
+      details: { reachable: { x: r.x, y: r.y, width: r.width, height: r.height } },
+    });
+  }
+
+  private mapNotes(facet: PointerFacet, map: AffineMap | null): string[] {
+    if (map) return [`through the calibrated absolute map (residual ${map.residualPx} px)`];
+    if ((facet.absoluteAccuracy ?? 'exact') === 'calibratable') return ['the absolute device is not calibrated: the move assumes its range matches the picture (desktop_pointer_calibrate checks it)'];
+    return [];
   }
 
   async nudge(req: NudgeRequest, signal: AbortSignal): Promise<MoveOutcome> {
-    const facet = this.facet();
+    const facet = await this.freshFacet(signal);
     const mode = facet.mode();
     const route = routeNudge(mode, req.strictRelative);
     if (route === 'refuse-relative') {
@@ -155,12 +215,14 @@ export class PointerAdapterImpl implements PointerAdapter {
     const size = this.viewport();
     const base = synthesisBase(facet, this.trackState, this.host.generation(), this.host.epoch(), this.host.target);
     const wanted = applyDelta(base.pos, req.by);
-    const to = req.purpose === 'automated' ? clampToInnerMargin(wanted, size) : clampToViewport(wanted, size);
-    await this.sendAbsolute(facet, to, this.sig(signal));
+    const map = this.absMap(facet);
+    const to = this.absoluteTarget(wanted, req.purpose, size, map);
+    await this.sendAbsolute(facet, to, this.sig(signal), map);
     const notes = [`synthesised as one absolute move from the ${base.source === 'reported' ? 'position the target reported' : 'last position this server commanded'}`];
     if (base.source === 'commanded') notes.push('a person may have moved the mouse since; without a reported position the server cannot know');
     if (to.x !== wanted.x || to.y !== wanted.y) notes.push(req.purpose === 'automated' ? 'clamped to the inner margin of the screen' : 'clamped to the edge of the screen');
-    return { path: 'synthesized-absolute', position: to, confidence: 'commanded', uncertaintyPx: 0, notes };
+    notes.push(...this.mapNotes(facet, map));
+    return { path: 'synthesized-absolute', position: to, confidence: 'commanded', uncertaintyPx: map ? map.residualPx : 0, notes };
   }
 
   /** A held press (down) or its release (up), owned by the session (§4.2). */
@@ -278,7 +340,7 @@ export class PointerAdapterImpl implements PointerAdapter {
 
   /** Press at `from`, move to `to` in steps of at most 64 px, release in a finally block (§5.9). */
   async drag(from: Point, to: Point, button: PointerButton, signal: AbortSignal): Promise<MoveOutcome> {
-    const facet = this.facet();
+    const facet = await this.freshFacet(signal);
     if (routeMove(facet.mode(), this.host.config.mode) === 'translated-relative') {
       this.checkButton(facet, button);
       return this.relative(() => this.translatedDrag(facet, from, to, button, signal));
@@ -286,9 +348,19 @@ export class PointerAdapterImpl implements PointerAdapter {
     this.checkButton(facet, button);
     const live = this.host.live();
     const sig = AbortSignal.any([signal, live]);
-    const start = await this.moveTo({ to: from, purpose: 'user' }, sig);
-    const size = this.viewport();
-    const end = clampToViewport(to, size);
+    const map = this.absMap(facet);
+    // Both ends are checked before anything is sent: a drag never presses and then finds its end unreachable.
+    const end = this.absoluteTarget(to, 'user', this.viewport(), map);
+    this.absoluteTarget(from, 'user', this.viewport(), map);
+    // The ends are source pixels of this connection and picture size: a resize or reconnect on the way
+    // stops the drag before the press, or before the next step (the button is released either way).
+    const check = this.frameBinding();
+    const start = await this.moveWith(facet, { to: from, purpose: 'user' }, sig);
+    try {
+      check();
+    } catch (e) {
+      throw partial(e, true);
+    }
     let pressed = false;
     let failure: unknown = null;
     try {
@@ -303,8 +375,9 @@ export class PointerAdapterImpl implements PointerAdapter {
       const a = start.position!;
       const steps = Math.max(1, Math.ceil(Math.hypot(end.x - a.x, end.y - a.y) / DRAG_STEP_PX));
       for (let i = 1; i <= steps; i++) {
+        check(true);
         const p = { x: Math.round(a.x + ((end.x - a.x) * i) / steps), y: Math.round(a.y + ((end.y - a.y) * i) / steps) };
-        await this.sendAbsolute(facet, p, sig);
+        await this.sendAbsolute(facet, p, sig, map);
       }
     } catch (e) {
       failure = e;
@@ -312,7 +385,7 @@ export class PointerAdapterImpl implements PointerAdapter {
     if (pressed) await this.releaseButton(facet, button, live);
     // The move to the start point was sent in any case.
     if (failure) throw partial(failure, true);
-    return { path: 'native-absolute', position: end, confidence: 'commanded', uncertaintyPx: 0, notes: [] };
+    return { path: 'native-absolute', position: end, confidence: 'commanded', uncertaintyPx: map ? map.residualPx : 0, notes: this.mapNotes(facet, map) };
   }
 
   /**
@@ -320,7 +393,7 @@ export class PointerAdapterImpl implements PointerAdapter {
    * TargetLock; refused while a button is held. On an absolute pointer the position is the commanded one.
    */
   async locate(signal: AbortSignal): Promise<MoveOutcome> {
-    const facet = this.facet();
+    const facet = await this.freshFacet(signal);
     const sig = this.sig(signal);
     if (routeMove(facet.mode(), this.host.config.mode) !== 'translated-relative') {
       const c = this.trackState.lastCommand(this.host.generation(), this.host.epoch());
@@ -329,7 +402,8 @@ export class PointerAdapterImpl implements PointerAdapter {
           target: this.host.target, input: 'not_sent', next: [{ tool: 'desktop_mouse_move', args: { target: this.host.target }, why: 'move to an explicit point (x, y)' }],
         });
       }
-      return { path: 'native-absolute', position: c.pos, confidence: 'commanded', uncertaintyPx: 0, notes: ['the pointer is absolute: its position is where it was last moved'] };
+      const map = this.absMap(facet);
+      return { path: 'native-absolute', position: c.pos, confidence: 'commanded', uncertaintyPx: map ? map.residualPx : 0, notes: ['the pointer is absolute: its position is where it was last moved', ...this.mapNotes(facet, map)] };
     }
     return this.relative(() => this.withLock('desktop_pointer_locate', async () => {
       this.engine.requireNotHeld('finding the cursor');
@@ -345,7 +419,7 @@ export class PointerAdapterImpl implements PointerAdapter {
   }
 
   async calibrate(signal: AbortSignal): Promise<CalibrationReport> {
-    const facet = this.facet();
+    const facet = await this.freshFacet(signal);
     const mode = facet.mode();
     if (mode.native.includes('relative') && facet.moveRelative && facet.relative) {
       const sig = this.sig(signal);
@@ -358,8 +432,64 @@ export class PointerAdapterImpl implements PointerAdapter {
     if (mode.native.includes('absolute') && (facet.absoluteAccuracy ?? 'exact') === 'exact') {
       return { kind: 'not-needed', samples: 0, notes: ['the pointer is exact and absolute: source pixels map one to one'] };
     }
-    throw err('CAPABILITY_UNAVAILABLE', 'calibration of this absolute device (an affine map) arrives with the PiKVM backend', {
-      target: this.host.target, cause: 'no_facet', input: 'not_sent',
+    if (!mode.native.includes('absolute') || !facet.moveAbsolute) {
+      throw err('CAPABILITY_UNAVAILABLE', 'this pointer can be calibrated neither as a relative device nor as an absolute one right now', {
+        target: this.host.target, cause: 'no_facet', input: 'not_sent',
+      });
+    }
+    return this.calibrateAbsolute(facet, this.sig(signal));
+  }
+
+  /**
+   * The affine map of a calibratable absolute device (§5.7). Takes the TargetLock and refuses to run
+   * while a button is held. The old map is dropped first: positions are commanded raw while it runs.
+   */
+  private async calibrateAbsolute(facet: PointerFacet, signal: AbortSignal): Promise<CalibrationReport> {
+    return this.withLock('desktop_pointer_calibrate', async () => {
+      this.engine.requireNotHeld('calibration');
+      await this.ensureSize(signal);
+      const size = this.viewport();
+      if (!this.host.capture) throw err('CAPABILITY_UNAVAILABLE', 'this target has no screen, so the cursor cannot be seen', { target: this.host.target, cause: 'no_facet', input: 'not_sent' });
+      const gen = this.host.generation();
+      const live = this.host.live();
+      let sent = false;
+      // The probes move the pointer without the track: from here on no earlier position is current.
+      this.trackState.setAbsMap(null);
+      this.trackState.clearPosition();
+      try {
+        const r = await calibrateAffine({
+          target: this.host.target,
+          clock: this.host.clock,
+          size,
+          move: async (to, sig) => {
+            try {
+              await facet.moveAbsolute!(to, sig);
+            } catch (e) {
+              if (!notSent(e)) sent = true;
+              throw e;
+            }
+            sent = true;
+            if (live.aborted || this.host.generation() !== gen) {
+              throw live.reason ?? err('SESSION_LOST', 'the connection was replaced during calibration', { target: this.host.target });
+            }
+            this.host.gate.noteInput('pointer');
+          },
+          look: (sig) => this.engine.look(sig),
+          fidelity: () => this.host.fidelity?.() ?? 'lossless',
+          ...(this.host.config.hotspot ? { hotspot: this.host.config.hotspot } : {}),
+          ...(this.host.adjacentMonitors ? { adjacent: this.host.adjacentMonitors } : {}),
+          epoch: () => this.host.epoch(),
+        }, signal);
+        if (this.host.epoch() !== r.map.epoch || this.host.generation() !== gen) {
+          throw err('CALIBRATION_FAILED', 'the screen changed while calibration finished; nothing was stored', { target: this.host.target, cause: 'resized', input: 'sent', retryable: false });
+        }
+        this.trackState.setAbsMap(r.map);
+        this.trackState.commanded(r.last, this.host.clock.now(), gen, r.map.epoch, facet.reportedPosition?.()?.seq ?? 0);
+        return r.report;
+      } catch (e) {
+        this.trackState.clearPosition();
+        throw partial(e, sent);
+      }
     });
   }
 
@@ -387,37 +517,39 @@ export class PointerAdapterImpl implements PointerAdapter {
    * Binds a translated operation to the connection, framebuffer epoch and display layout its source
    * coordinates were taken in: the returned check throws FRAME_STALE once any of them moved on.
    */
-  private frameBinding(): () => void {
+  private frameBinding(): (afterPress?: boolean) => void {
     const gen = this.host.generation();
     let epoch = this.host.epoch();
     const rev = this.host.layoutRev?.() ?? 0;
-    return () => {
+    return (afterPress = false) => {
       const t = this.host.target;
       // Epoch 0: no frame was seen before the call, so no coordinates came from one; the first is adopted.
       if (epoch === 0) epoch = this.host.epoch();
       const cause = this.host.generation() !== gen ? 'reconnected' : this.host.epoch() !== epoch ? 'resized' : (this.host.layoutRev?.() ?? 0) !== rev ? 'layout_changed' : null;
       if (!cause) return;
-      throw err('FRAME_STALE', `the screen ${cause === 'resized' ? 'was resized' : cause === 'reconnected' ? 'connection was re-established' : 'layout changed'} while the pointer was moving; the target's coordinates no longer address the screen, and nothing was pressed`, {
+      throw err('FRAME_STALE', `the screen ${cause === 'resized' ? 'was resized' : cause === 'reconnected' ? 'connection was re-established' : 'layout changed'} while the pointer was moving; the target's coordinates no longer address the screen, and ${afterPress ? 'the drag was stopped and its button released' : 'nothing was pressed'}`, {
         target: t, cause, input: 'not_sent', next: [{ tool: 'desktop_screenshot', args: { target: t } }],
       });
     };
   }
 
-  private async sendAbsolute(facet: PointerFacet, to: Point, signal: AbortSignal): Promise<void> {
+  /** `to` is in picture pixels; with a map it is commanded through it (§5.7). The track holds `to`. */
+  private async sendAbsolute(facet: PointerFacet, to: Point, signal: AbortSignal, map: AffineMap | null = null): Promise<void> {
     if (!facet.moveAbsolute) {
       throw err('POINTER_ABSOLUTE_UNAVAILABLE', 'this target cannot move the pointer to a point', { target: this.host.target, cause: 'translation_unavailable', input: 'not_sent' });
     }
     const reportedSeq = facet.reportedPosition?.()?.seq ?? 0;
     const live = this.host.live();
     const gen = this.host.generation();
-    await facet.moveAbsolute(to, signal);
+    await facet.moveAbsolute(map ? toDevice(map, to) : to, signal);
     if (live.aborted || this.host.generation() !== gen) {
       throw partial(live.reason ?? err('SESSION_LOST', 'the connection was replaced while the pointer move was being written', { target: this.host.target }), true, 'unknown');
     }
     this.host.gate.noteInput('pointer');
     this.trackState.commanded(to, this.host.clock.now(), gen, this.host.epoch(), reportedSeq);
-    if (this.owed.size) {
-      // This event carried a mask without the owed buttons: they are released now.
+    if (this.owed.size && facet.buttonsFollowMove === true) {
+      // This event carried a mask without the owed buttons: they are released now. Only where a move
+      // carries the button mask (RFB); kvmd's moves say nothing about buttons.
       const ids = [...this.owed];
       this.owed.clear();
       for (const id of ids) this.host.gate.dropHold(id);

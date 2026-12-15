@@ -95,3 +95,36 @@ test('releaseWhere waits its turn in the FIFO', async () => {
   assert.deepEqual(released, [['button left']]);
   g.close();
 });
+
+test('a transition requested inside a running call runs there at once; a timer started inside it that fires after the call queues normally (§4.2, §8.3)', async () => {
+  const { g } = gate();
+  const order: string[] = [];
+  let timerDone: Promise<void> | null = null;
+  const first = g.run(session('a'), 'capture during a jog', async () => {
+    order.push('call+');
+    // Would deadlock if it waited for its own caller's slot.
+    await g.transition('open the stream', async () => { order.push('inline transition'); }, { maxWaitMs: 1000, held: 'refuse' });
+    // A linger timer armed here must not inherit the slot once the call is over.
+    timerDone = new Promise<void>((resolve) => setTimeout(() => {
+      void g.transition('close the stream', async () => { order.push('queued transition'); }, { maxWaitMs: 1000, held: 'refuse' }).then(() => resolve());
+    }, 45));
+    await sleep(30);
+    order.push('call-');
+  }, signal());
+  const second = g.run(session('b'), 'next call', async () => { order.push('second'); await sleep(40); order.push('second-'); }, signal());
+  await first;
+  await second;
+  await timerDone;
+  // The timer fired after the first call left its slot, while the second ran: it waited its turn.
+  assert.deepEqual(order, ['call+', 'inline transition', 'call-', 'second', 'second-', 'queued transition']);
+  g.close();
+});
+
+test('an inline transition still refuses held input with INPUT_HELD, not sent', async () => {
+  const { g } = gate();
+  const s = session('a');
+  await g.run(s, 'press', async () => { g.noteHeld('key ShiftLeft', s, true); }, signal());
+  await assert.rejects(g.run(s, 'capture', () => g.transition('open the stream', async () => {}, { maxWaitMs: 1000, held: 'refuse' }), signal()),
+    (e: { body?: { code: string; input?: string } }) => e.body?.code === 'INPUT_HELD' && e.body.input === 'not_sent');
+  g.close();
+});

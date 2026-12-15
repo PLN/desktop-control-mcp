@@ -82,6 +82,19 @@ export interface BackendHost {
   readonly limits: { maxFramebufferPixels: number };
   /** The target's keyboard layout table, for backends whose text path is 'layout'. */
   readonly layout: KeyLayout;
+  /**
+   * Runs fn as a session transition of this target (§4.2): queued in the InputGate's FIFO behind input
+   * in flight, after the drain time of queued input, with held input released first or refused with
+   * INPUT_HELD. A backend uses it for steps that reset remote input state (opening and closing the
+   * kvmd stream session, §8.3). Requested from inside the slot of a running input call (a capture
+   * during a jog), it runs there at once under the same rules instead of waiting for its own caller.
+   */
+  transition<T>(name: string, fn: () => Promise<T>, opts: { held: 'release' | 'refuse'; signal?: AbortSignal }): Promise<T>;
+  /**
+   * The time the remote side still needs to replay input it queued (kvmd print), in ms; 0 when none.
+   * A transition waits for it in the input slot, so a backend's own optional step postpones instead.
+   */
+  inputDrainMs?(): number;
 }
 
 export type DisconnectReason = 'idle' | 'shutdown' | 'reconfigure' | 'error';
@@ -129,4 +142,9 @@ export interface BackendProbe {
   /** Seconds since any input from any source, when the remote side reports it. */
   idleSeconds?: number | null;
   notes?: string[];
+  /**
+   * Why the target has no power facet although the appliance offers one ("ATX is not wired on this
+   * PiKVM"): status shows it in place of the appliance's meaningless reading (§4.4).
+   */
+  powerUnavailable?: string;
 }

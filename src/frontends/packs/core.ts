@@ -113,6 +113,8 @@ function statusText(s: TargetStatus): string {
   if (size) lines.push(`The screen is ${size.width}x${size.height}. That is a fact about the screen, not a coordinate space: click with pixels of a screenshot.`);
   if (s.input.held.length) lines.push(`Held: ${s.input.held.map((h) => `${h.id} by session ${h.session}, released in ${Math.round(h.releasesInMs / 1000)} s`).join('; ')}`);
   if (s.displays.hint) lines.push(`Hint: ${s.displays.hint}`);
+  if (s.power && 'unavailable' in s.power) lines.push(`Power: ${s.power.unavailable}`);
+  if (s.pointerTrack.absoluteMap === 'uncalibrated') lines.push('The absolute pointer is not calibrated: desktop_pointer_calibrate checks that its range matches the picture.');
   return lines.join('\n');
 }
 const desktopStatus: ToolDefinition<Infer<typeof statusArgs>> = {

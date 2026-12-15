@@ -28,6 +28,11 @@ export interface KeyboardHost {
   unreleased(ids: readonly string[]): void;
   /** Keys whose release was written after all: they leave the reconnect cleanup record. */
   cleared?(ids: readonly string[]): void;
+  /**
+   * Keys in the reconnect cleanup record: a key-down whose arrival is unknown, or a key-up that could
+   * not be written. They may be held on the target (see PointerHost.pendingButtons).
+   */
+  pendingKeys?(): readonly string[];
 }
 
 export class KeyboardServiceImpl implements KeyboardService {
@@ -132,7 +137,18 @@ export class KeyboardServiceImpl implements KeyboardService {
     if (outcome.delivery === 'queued') {
       this.host.gate.noteQueued(outcome.drainMs);
       if (opts.wait && outcome.drainMs <= MAX_DRAIN_WAIT_MS) {
-        await this.host.clock.sleep(outcome.drainMs, signal);
+        try {
+          await this.host.clock.sleep(outcome.drainMs, sig);
+        } catch (e) {
+          // The text was accepted: whether it all replayed, or was cut short (kvmd resets its HID when
+          // the session drops), is not known. Never retryable: a retry would type it twice.
+          const ce = toControlError(e);
+          throw err('INPUT_STATE_UNKNOWN', `the text was queued on the target, but waiting for it to replay was interrupted (${ce.body.code}: ${ce.body.situation}); it may still be replaying, or it was cut short`, {
+            target: this.host.target, cause: 'interrupted_drain', input: 'sent', retryable: false,
+            details: { chars: outcome.chars, drainMs: outcome.drainMs, interruptedBy: ce.body.code },
+            next: [{ tool: 'desktop_screenshot', args: { target: this.host.target } }],
+          });
+        }
         return { chars: outcome.chars, delivery: 'sent', drainMs: 0, warnings };
       }
     }
@@ -140,10 +156,27 @@ export class KeyboardServiceImpl implements KeyboardService {
   }
 
   /** Releases every held key on the target, whoever holds it. Runs inside an InputGate slot. */
-  async releaseAll(_signal: AbortSignal): Promise<readonly string[]> {
+  async releaseAll(signal: AbortSignal): Promise<readonly string[]> {
     const r = await this.host.gate.releaseNow((h) => h.id.startsWith('key '), 'desktop_release_all');
-    if (r.failed.length || r.recorded.length) throw releaseFailed(this.host.target, r.released, r.failed, r.recorded);
-    return r.released;
+    const released = [...r.released];
+    const failed = [...r.failed];
+    // The cleanup record's keys too (a key-down whose arrival is unknown): the target may hold them now.
+    const pending = (this.host.pendingKeys?.() ?? []).filter((id) => id.startsWith('key '));
+    const facet = this.host.keyboard();
+    for (const id of pending) {
+      if (released.includes(id) || failed.some((f) => f.id === id) || r.recorded.includes(id)) continue;
+      if (!facet) break;
+      try {
+        await facet.key({ code: id.slice('key '.length) as DomCode, down: false }, AbortSignal.any([signal, cleanupSignal()]));
+        this.host.cleared?.([id]);
+        released.push(id);
+      } catch (e) {
+        const ce = toControlError(e);
+        failed.push({ id, error: `${ce.body.code}${ce.body.cause ? `/${ce.body.cause}` : ''}: ${ce.body.situation}` });
+      }
+    }
+    if (failed.length || r.recorded.length) throw releaseFailed(this.host.target, released, failed, r.recorded);
+    return released;
   }
 
   /** Key-ups for keys this call pressed; on a lost connection they are not sent but recorded. */

@@ -94,6 +94,8 @@ export class VncTargetBackend implements TargetBackend {
       button: (b, down, signal) => this.button(b, down, signal),
       scroll: (by, signal) => this.scroll(by, signal),
       scrollAxes: cfg.scrollAxes,
+      // RFB PointerEvent carries the whole button mask with every move.
+      buttonsFollowMove: true,
       absoluteAccuracy: 'exact',
       reportedPosition: () => this.reportedPosition(),
       cursorVisibility: (): CursorVisibility => (cfg.pointerPos ? 'position-reported' : 'frame-visible'),

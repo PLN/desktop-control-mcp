@@ -1,9 +1,9 @@
 // desktop_status (§4.4): is this target usable right now, and if not, why. Changes nothing.
 import type { Clock, Gate } from '../api/common.js';
 import type { ErrorBody } from '../api/errors.js';
-import type { PictureReading, PowerReading } from '../api/facets.js';
+import type { PictureReading, PointerFacet, PowerReading } from '../api/facets.js';
 import type { Session } from '../api/frontend.js';
-import type { TargetStatus } from '../api/services.js';
+import type { AffineMap, TargetStatus } from '../api/services.js';
 import { ALL_GATES } from './arm.js';
 import { toControlError } from './errors.js';
 import type { TargetRuntimeImpl } from './target-runtime.js';
@@ -65,7 +65,7 @@ export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signa
       ...(position && track.uncertaintyPx !== null ? { uncertaintyPx: track.uncertaintyPx } : {}),
       // Relative targets: the learned px per count of each step profile (x axis; §5.4).
       ...(rt.capabilities.has('pointer.relative') ? { gain: { cruise: round2(track.gain.cruise.x), fine: round2(track.gain.fine.x) } } : {}),
-      ...(facets.pointer && (facets.pointer.absoluteAccuracy ?? 'exact') === 'exact' && facets.pointer.mode().native.includes('absolute') ? { absoluteMap: 'identity' as const } : {}),
+      ...absoluteMap(facets.pointer, track.absMap, rt.epoch()),
     },
     idle: {
       anyInputSeconds: probe.idleSeconds ?? null,
@@ -78,8 +78,20 @@ export async function buildStatus(rt: TargetRuntimeImpl, session: Session, signa
   };
   if (probe.error) status.error = probe.error;
   if (power) status.power = power;
+  else if (probe.powerUnavailable) status.power = { unavailable: probe.powerUnavailable };
   if (media) status.media = media;
+  if (probe.notes?.length) status.notes = [...probe.notes];
   return status;
+}
+
+/**
+ * §5.7: 'identity' for an exact absolute pointer, 'calibrated' or 'uncalibrated' for a calibratable
+ * one in absolute mode; nothing while the pointer is relative.
+ */
+function absoluteMap(pointer: PointerFacet | undefined, map: AffineMap | null, epoch: number): { absoluteMap?: 'identity' | 'calibrated' | 'uncalibrated' } {
+  if (!pointer || !pointer.mode().native.includes('absolute')) return {};
+  if ((pointer.absoluteAccuracy ?? 'exact') === 'exact') return { absoluteMap: 'identity' };
+  return { absoluteMap: map && map.epoch === epoch ? 'calibrated' : 'uncalibrated' };
 }
 
 /**
