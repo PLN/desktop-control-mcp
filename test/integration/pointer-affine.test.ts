@@ -215,3 +215,20 @@ test('calibration prose names no source pixel positions when the caller sees a s
     await h.close();
   }
 });
+
+test('validation falls back to an orthogonal jog when the horizontal jog crosses a cursor-shape border', async () => {
+  // First validation point on 1280x720 is (384, 467) with inward horizontal jog +40 px to (424, 467).
+  // Place a control starting at x = 400 that switches the cursor to a hand (simulating a window border).
+  const h = await sim({
+    monitors: ONE,
+    absolute: { ax: 1, bx: 0, ay: 1, by: 0 },
+    controls: [{ rect: { x: 400, y: 400, width: 120, height: 140 }, fill: [60, 60, 80], cursor: 'hand' }],
+  });
+  try {
+    const r = await calibrate(h);
+    assert.ok(r.map && r.map.residualPx <= 1.5, JSON.stringify(r));
+    assert.deepEqual(r.map.reachable, { x: 0, y: 0, width: 1280, height: 720 });
+  } finally {
+    await h.close();
+  }
+});

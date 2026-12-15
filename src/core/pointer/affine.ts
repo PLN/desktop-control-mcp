@@ -110,11 +110,18 @@ export function robustFit(samples: readonly Sample[], size: Size): { fit: Rough;
 
 /**
  * Where the commanded range [0, size − 1] lands in the picture: the part the device can address,
- * rounded to whole pixels (a fit of 0.3 px past an edge is that edge).
+ * rounded to whole pixels, snapping edges within the validation tolerance (3 px) so 1–2 px of lossy
+ * fit noise on a 1:1 display does not lock out the outer pixel row or column.
  */
 export function reachableRect(f: Rough, size: Size): Rect | null {
-  const lo = (a: number, b: number, n: number) => Math.max(0, Math.round(Math.min(b, a * (n - 1) + b)));
-  const hi = (a: number, b: number, n: number) => Math.min(n - 1, Math.round(Math.max(b, a * (n - 1) + b)));
+  const lo = (a: number, b: number, n: number) => {
+    const v = Math.max(0, Math.round(Math.min(b, a * (n - 1) + b)));
+    return v <= VALIDATION_TOLERANCE_PX ? 0 : v;
+  };
+  const hi = (a: number, b: number, n: number) => {
+    const v = Math.min(n - 1, Math.round(Math.max(b, a * (n - 1) + b)));
+    return n - 1 - v <= VALIDATION_TOLERANCE_PX ? n - 1 : v;
+  };
   const x0 = lo(f.ax, f.bx, size.width);
   const x1 = hi(f.ax, f.bx, size.width);
   const y0 = lo(f.ay, f.by, size.height);
@@ -310,17 +317,32 @@ export async function calibrateAffine(h: AffineHost, signal: AbortSignal): Promi
     x: reachable.x + Math.round(f.x * (reachable.width - 1)),
     y: reachable.y + Math.round(f.y * (reachable.height - 1)),
   }, reachable, 8));
-  const midReach = reachable.x + (reachable.width - 1) / 2;
+  const midReachX = reachable.x + (reachable.width - 1) / 2;
+  const midReachY = reachable.y + (reachable.height - 1) / 2;
+  const jogX = Math.max(2, FINE_JOG_PX / fit.ax);
+  const jogY = Math.max(2, FINE_JOG_PX / fit.ay);
   const errors: number[] = [];
   const validation: Record<string, unknown>[] = [];
   for (const t of checks) {
     const c = toDevice(fit, t);
-    const dir = t.x < midReach ? 1 : -1;
-    const jog = Math.max(2, FINE_JOG_PX / fit.ax);
-    const s = await probe(c, { dx: dir * jog, dy: 0 }, t, { dx: dir * jog * fit.ax, dy: 0 });
+    const dirX = t.x < midReachX ? 1 : -1;
+    const dirY = t.y < midReachY ? 1 : -1;
+    // Try horizontal inward first; if that jog crosses a window border or hover highlight (changing
+    // the cursor shape or hiding one end), try vertical inward and the reversed axes before giving up.
+    const dirs = [
+      { dx: dirX * jogX, dy: 0 },
+      { dx: 0, dy: dirY * jogY },
+      { dx: -dirX * jogX, dy: 0 },
+      { dx: 0, dy: -dirY * jogY },
+    ];
+    let s: Sample | null = null;
+    for (const d of dirs) {
+      s = await probe(c, d, t, { dx: d.dx * fit.ax, dy: d.dy * fit.ay });
+      if (s) break;
+    }
     const e = s ? Math.hypot(s.t.x - t.x, s.t.y - t.y) : Infinity;
     errors.push(e);
-    validation.push({ wanted: t, seen: s ? roundPt(s.t) : null, errorPx: Number.isFinite(e) ? round1(e) : null });
+    validation.push({ seen: s !== null, errorPx: Number.isFinite(e) ? round1(e) : null });
   }
   const worst = Math.max(...errors);
   if (!(worst <= VALIDATION_TOLERANCE_PX)) {

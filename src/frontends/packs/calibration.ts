@@ -89,7 +89,9 @@ const desktopPointerMode: ToolDefinition<Infer<typeof modeArgs>> = {
     const before = t.pointer.track();
     const { state, changed } = await t.setPointerMode(args.mode, call.signal);
     const now = state.native[0] ?? args.mode;
-    const forgot = `the pointer position${before.absMap ? ' and the absolute calibration' : ''} were forgotten`;
+    const forgot = before.absMap
+      ? 'the pointer position and the absolute calibration were forgotten'
+      : 'the pointer position was forgotten';
     const text = changed
       ? `${t.name}: the pointer is now ${now}. ${state.switchCost === 'disruptive' ? `The device was re-enumerated: ${forgot}` : `${forgot[0]!.toUpperCase()}${forgot.slice(1)}`}; move to an explicit point next${now === 'relative' ? ' (or desktop_pointer_locate)' : ''}.`
       : `${t.name}: the pointer was already ${now}; nothing was switched.`;

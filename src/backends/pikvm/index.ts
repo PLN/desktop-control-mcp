@@ -378,6 +378,7 @@ export class PikvmTargetBackend implements TargetBackend {
 
   private async captureFresh(signal: AbortSignal): Promise<RawFrame> {
     await this.stream.ensureOpen(signal);
+    let snapshotMisses = 0;
     for (;;) {
       await this.requireStream();
       const startedAt = this.host.clock.now();
@@ -386,12 +387,25 @@ export class PikvmTargetBackend implements TargetBackend {
       this.noteStreamer(streamer);
       if (streamer.source?.online) {
         const epoch = this.epoch;
-        const jpeg = await this.client.snapshot(signal);
+        const snap = await this.client.snapshot(signal);
         await this.requireStream();
-        if (jpeg) return this.decode(jpeg, startedAt, epoch);
+        if (snap instanceof Uint8Array) return this.decode(snap, startedAt, epoch);
+        snapshotMisses++;
+        this.host.log.info('kvmd snapshot returned 503 while streamer online', {
+          target: this.host.target, attempt: snapshotMisses, ms: snap.ms, message: snap.unavailable,
+        });
+        if (!this.inStartGrace() && snapshotMisses >= 3) {
+          throw err('NO_PICTURE', `no picture: kvmd snapshot unavailable (${snap.unavailable})`, {
+            target: this.host.target, cause: 'starting', retryable: true, retryAfterMs: 2000,
+            details: { endpoint: this.endpoint, message: snap.unavailable, attempts: snapshotMisses },
+          });
+        }
+        await this.host.clock.sleep(CAPTURE_POLL_MS, signal);
+        continue;
       }
       if (!this.inStartGrace()) {
-        if (streamer.source === null || streamer.source.online) {
+        if (streamer.source === null) {
+          this.host.log.warn('kvmd capture gave no frame (streamer null)', { target: this.host.target });
           throw err('NO_PICTURE', `no picture: kvmd did not start capturing within ${(this.cfg.captureStartMs / 1000).toFixed(1)} s`, {
             target: this.host.target, cause: 'starting', retryable: true, retryAfterMs: 2000, details: { endpoint: this.endpoint },
           });

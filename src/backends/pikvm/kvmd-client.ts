@@ -6,8 +6,8 @@ import type { PikvmConfig } from './config.js';
 
 /** One API request may take this long before it counts as unreachable. */
 export const REQUEST_TIMEOUT_MS = 10_000;
-/** A snapshot is a JPEG of the current picture; kvmd answers in well under a second when it has one. */
-export const SNAPSHOT_TIMEOUT_MS = 5_000;
+/** A snapshot is a JPEG of the current picture; allow headroom for occasional uStreamer hiccups while no-signal is guarded separately. */
+export const SNAPSHOT_TIMEOUT_MS = 8_000;
 
 /** What the request was for: decides the error code a refusal maps to. */
 export type Purpose = 'read' | 'input' | 'media' | 'power';
@@ -140,11 +140,12 @@ export class KvmdClient {
   }
 
   /**
-   * The current picture as JPEG, or null when kvmd says it has none (503: no capture process).
+   * The current picture as JPEG, or a 503 miss (no capture process, or transient streamer busy).
    * Never called while the streamer runs without a source signal: kvmd then hangs until timeout (V12).
    */
-  async snapshot(signal: AbortSignal, timeoutMs = SNAPSHOT_TIMEOUT_MS): Promise<Uint8Array | null> {
+  async snapshot(signal: AbortSignal, timeoutMs = SNAPSHOT_TIMEOUT_MS): Promise<Uint8Array | { unavailable: string; ms: number }> {
     const what = 'GET /api/streamer/snapshot';
+    const t0 = Date.now();
     const sig = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     let res: Awaited<ReturnType<typeof fetch>>;
     let body: ArrayBuffer;
@@ -154,7 +155,9 @@ export class KvmdClient {
     } catch (e) {
       throw this.transportError(e, what, signal, sig, timeoutMs, 'read');
     }
-    if (res.status === 503) return null;
+    if (res.status === 503) {
+      return { unavailable: kvmdMessage(res.statusText, new TextDecoder().decode(body)), ms: Date.now() - t0 };
+    }
     if (!res.ok) throw this.apiError(res.status, kvmdMessage(res.statusText, new TextDecoder().decode(body)), what, 'read');
     return new Uint8Array(body);
   }
