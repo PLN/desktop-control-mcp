@@ -11,7 +11,7 @@ export interface ToolsInput {
   out: (line: string) => void;
 }
 
-/** Lists the tools this configuration exposes, per transport ceiling. */
+/** Lists the tools this configuration exposes, per transport ceiling; for `cli`, those `call --local` runs. */
 export function runTools(input: ToolsInput): number {
   const { router, env, out } = input;
   const ceilings = [
@@ -22,7 +22,8 @@ export function runTools(input: ToolsInput): number {
   const report = ceilings.map(({ transport, ceiling }) => {
     const s = router.openSession({ transport, ceiling });
     try {
-      return { transport, ceiling: [...ceiling], tools: router.listTools(s) };
+      const tools = router.listTools(s).filter((t) => transport !== 'cli' || router.tool(t.name)?.stateless);
+      return { transport, ceiling: [...ceiling], tools };
     } finally {
       s.close();
     }

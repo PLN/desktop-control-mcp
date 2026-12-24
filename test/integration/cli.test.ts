@@ -80,12 +80,13 @@ test('call --local: a stateless tool runs and writes its image; a stateful one i
   } finally { await mock.close(); }
 });
 
-test('tools lists per transport ceiling', async () => {
+test('tools lists per transport ceiling, and for cli only what call --local runs', async () => {
   const r = await run(['tools', '--json'], { DCM_TARGETS: registry(5900), DCM_STDIO_ARM: '' });
   assert.equal(r.code, 0, r.stderr);
   const report = JSON.parse(r.stdout) as { transport: string; tools: { name: string }[] }[];
   const stdio = report.find((x) => x.transport === 'mcp-stdio')!;
   const cli = report.find((x) => x.transport === 'cli')!;
   assert.ok(!stdio.tools.some((t) => t.name === 'desktop_key'));
-  assert.ok(cli.tools.some((t) => t.name === 'desktop_key'));
+  assert.ok(!stdio.tools.some((t) => t.name === 'desktop_type'));
+  assert.deepEqual(cli.tools.map((t) => t.name).filter((n) => ['desktop_type', 'desktop_screenshot', 'desktop_key', 'desktop_mouse_click', 'desktop_release_all'].includes(n)).sort(), ['desktop_screenshot', 'desktop_type']);
 });

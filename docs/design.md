@@ -2522,8 +2522,8 @@ and held keys outlive a call. A process that starts, runs one tool and exits has
   invocation opens a session and deletes it on exit.
 - `call --local` runs one tool in this process, with no server, and accepts only tools marked
   `stateless` (§3.3): `desktop_targets`, `desktop_status`, `desktop_screenshot`, `desktop_read_text`,
-  `desktop_wait_for`, `desktop_type`, and the power and media tools. Anything that needs or leaves
-  state is refused with `INVALID_ARGUMENT`, cause `needs_server`. Its ceiling is `DCM_CLI_ARM`.
+  `desktop_wait_for`, `desktop_type` and `desktop_guide`. Anything that needs or leaves state, the power
+  and media tools included, is refused with `INVALID_ARGUMENT`, cause `needs_server`. Its ceiling is `DCM_CLI_ARM`.
 
 This replaces the hand-written JSON-RPC clients that tests, operations and smoke checks would otherwise
 each grow. `check`, `tools` and `pin` (§11.2) need no server either.
@@ -2963,7 +2963,7 @@ There is no `.env` loader. Use `node --env-file`, the container's environment or
 | `desktop-control-mcp` or `serve` | — | Runs the server on the configured transport |
 | `call <tool> [json]` | yes | One tool call as a client of `mcp-http`; `--session <file>` keeps one session across invocations (§9.1) |
 | `call --local <tool> [json]` | no | One stateless tool in this process |
-| `tools` | no | Lists the tools this configuration exposes, per transport ceiling |
+| `tools` | no | Lists the tools this configuration exposes, per transport ceiling; under `cli`, those `call --local` runs |
 | `check [--probe]` | no | Validates the registry and prints the target table. With `--probe` it also runs each backend's passive probe (§4.4): it authenticates to no desktop and starts no stream |
 | `pin <target>` | no | Fetches and stores a TLS certificate for `pin` mode, through the backend (§10.3) |
 | `pair <target>` | no | Moonlight pairing (§8.4.4), Phase 4 |
