@@ -195,6 +195,11 @@ export interface PointerAdapter {
    */
   click(button: PointerButton, count: number, signal: AbortSignal): Promise<void>;
   scroll(by: Delta, signal: AbortSignal): Promise<void>;
+  /**
+   * Throws INVALID_ARGUMENT for a button this target lacks, and INPUT_HELD for one that is already
+   * down: a second press would end that drag. Sends nothing.
+   */
+  checkPress(button: PointerButton): void;
   /** Throws INVALID_ARGUMENT for a wheel movement this target cannot make. Sends nothing. */
   checkScroll(by: Delta): void;
   /** Releases every held button on the target, whoever holds it. Runs inside an InputGate slot. */

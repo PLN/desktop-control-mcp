@@ -149,6 +149,11 @@ export interface ToolDefinition<A = any> {
   argGates?(args: A): readonly Gate[];
   /** Whether this call sends keyboard or pointer input: it then takes the InputGate (§4.2) and pauses keep-awake. */
   sendsInput(args: A): boolean;
+  /**
+   * This input call also runs while another session holds a key or button (§4.2): it sends nothing that
+   * could combine with it, or checks for itself right before it does.
+   */
+  readonly allowHeldByOthers?: boolean;
   /** Needs no state from an earlier call and leaves none behind: usable through `call --local` (§9.1). */
   readonly stateless: boolean;
   /** The call's own deadline, replacing DCM_TOOL_TIMEOUT_MS (§11.1). */

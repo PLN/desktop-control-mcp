@@ -674,6 +674,8 @@ export interface ToolDefinition<A = unknown> {
   argGates?(args: A): readonly Gate[];
   /** Whether this call sends keyboard or pointer input: it then takes the InputGate (§4.2) and pauses keep-awake. */
   sendsInput(args: A): boolean;
+  /** This input call also runs while another session holds a key or button (§4.2). */
+  readonly allowHeldByOthers?: boolean;
   /** Needs no state from an earlier call and leaves none behind: usable through `call --local` (§9.1). */
   readonly stateless: boolean;
   /** The call's own deadline, replacing DCM_TOOL_TIMEOUT_MS (§11.1). */
@@ -860,8 +862,10 @@ export interface InputGate {
   /**
    * FIFO. One input-sending call at a time per target, across all sessions. The caller has passed
    * the TargetLock check and holds connectivity already; fn never connects and never transitions.
+   * Refused with INPUT_HELD while another session holds a key or button, unless allowHeldByOthers.
    */
-  run<T>(session: Session, tool: string, fn: () => Promise<T>, signal: AbortSignal): Promise<T>;
+  run<T>(session: Session, tool: string, fn: () => Promise<T>, signal: AbortSignal,
+    opts?: { allowHeldByOthers?: boolean }): Promise<T>;
   noteHeld(id: string, session: Session, held: boolean): void;
   held(): readonly HeldInput[];
   /** Adds to the estimated time the remote side needs to replay queued input. */
@@ -889,7 +893,8 @@ export interface InputGate {
 4. **Then the queue.** Calls wait in arrival order, at most `inputQueueWaitMs` (default 15 000), and
    then fail with `TARGET_BUSY`, cause `input_queue`, naming the call ahead. At the head of the queue
    the lock is checked again, and so is the connection generation: when the session was replaced while
-   the call waited, it fails with `SESSION_LOST` and `input: "not_sent"`.
+   the call waited, it fails with `SESSION_LOST` and `input: "not_sent"`. Last, held input is checked
+   (below).
 5. The tool's function runs, and the slot and the connectivity hold are released.
 
 Calls that only look do not queue.
@@ -916,6 +921,12 @@ from inside a move.
   60 000): the abandonment timeout. Both go through a `release` transition and are logged; status shows
   each hold with its owner and when it expires.
 - Until then the linger timer re-arms instead of closing the session, and keep-awake skips its turns.
+- Input of one session never combines with what another holds: while it holds a key or button, or its
+  failed call may have left one down (§4.1), input calls of other sessions fail with `INPUT_HELD`, cause
+  `other_session`, before anything is sent. Screenshots, status, `desktop_clipboard_set` and
+  `desktop_release_all` still work; the wake key of a screenshot is refused. The owner's own calls combine
+  with its holds on purpose (Shift held, then a click), with one exception: pressing a button that is
+  already down is `INPUT_HELD`, cause `button_down`, because it would end the drag in progress.
 - `desktop_release_all` releases every hold on the target, whoever owns it. It is the documented way out
   of `INPUT_HELD`.
 
@@ -3029,7 +3040,7 @@ Rules:
 | `CAPABILITY_UNAVAILABLE` | `no_facet`, `serial_console`, `not_wired` | — |
 | `DISARMED` | `target_flag`, `session_ceiling` | — |
 | `TARGET_BUSY` | `input_queue`, `locked` (with `holder`) | retry after `retryAfterMs` |
-| `INPUT_HELD` | — (with the holds and their owners) | `desktop_release_all` |
+| `INPUT_HELD` | `other_session`, `button_down`; — for a transition or a closed-loop pointer operation (with the holds and their owners) | `desktop_release_all`; for `button_down`, `desktop_mouse_click { action: "up" }` |
 | `UNREACHABLE` | `refused`, `dns`, `connect_timeout` | `desktop_status` |
 | `AUTH_FAILED` | `bad_password`, `too_many_attempts`, `server_refused`, `security_mismatch`, `token_rejected`, `permission_denied` | — |
 | `TLS_VERIFY_FAILED`, `TLS_PIN_MISMATCH` | `expired`, `untrusted`, `hostname`; — | — |

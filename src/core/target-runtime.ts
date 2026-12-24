@@ -119,6 +119,7 @@ export class TargetRuntimeImpl implements TargetHandle {
       queueWaitMs: this.config.inputQueueWaitMs, heldMaxMs: this.config.heldInputMaxMs,
       generation: () => this.gen,
       release: (ids, signal) => this.releaseIds(ids, signal),
+      leftDown: () => this.owedNow().map((id) => ({ id, session: this.cleanupRecord.get(id)!.session })),
     });
     const unreleased = (ids: readonly string[]) => this.noteOwed(ids);
     const cleared = (ids: readonly string[]) => { for (const id of ids) this.cleanupRecord.delete(id); };
@@ -227,6 +228,8 @@ export class TargetRuntimeImpl implements TargetHandle {
 
   /** SignalFacet.wake (§6.5): one harmless key press. The caller holds the InputGate slot. */
   async wake(signal: AbortSignal): Promise<{ sent: string }> {
+    // The screenshot around it may run while another session holds input; the key press may not.
+    this.gate.refuseHeldByOthers(this.gate.slotSession());
     const facet = this.backend.facets.signal;
     let r: { sent: string };
     if (facet?.wakeKey) {

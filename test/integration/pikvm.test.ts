@@ -625,6 +625,25 @@ test('a key left down by a failed request is released by itself, when the sessio
   }
 });
 
+test('a Ctrl that a failed key-up may have left down does not combine with another session\'s typing', async () => {
+  const h = await startKvm();
+  try {
+    let fail = true;
+    h.kvm.inputFault = (p, q) => (fail && p.endsWith('send_key') && q.state === 'false' && q.key === 'ControlLeft' ? 'before' : null);
+    errorOf(await h.call('desktop_key', { key: 'Ctrl+C' }));
+    const other = h.core.router.openSession({ transport: 'test', ceiling: new Set(['input']) });
+    const type = () => h.core.router.callTool(other, 'desktop_type', { text: 'w' }, new AbortController().signal);
+    const e = errorOf(await type());
+    assert.deepEqual([e.code, e.cause, e.input], ['INPUT_HELD', 'other_session', 'not_sent']);
+    assert.equal(h.kvm.events('print').length, 0);
+    fail = false;
+    for (let i = 0; i < 100 && h.kvm.keysDown.size > 0; i++) await sleep(30);
+    ok(await type());
+  } finally {
+    await h.close();
+  }
+});
+
 test('a key held on purpose after a failed release is not released by the retry', async () => {
   const h = await startKvm();
   try {

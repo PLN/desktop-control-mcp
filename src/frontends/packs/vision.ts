@@ -121,6 +121,8 @@ const desktopClickText: ToolDefinition<Infer<typeof clickTextArgs>> = {
   },
   async run(args, call) {
     const t = need(call.target);
+    const b = (args.button ?? 'left') as PointerButton;
+    t.pointer.checkPress(b);
     const { record, result, words } = await recognise(t, call, args, args.langs);
     const matches = findPhrase(words, args.text);
     if (matches.length === 0) {
@@ -151,7 +153,6 @@ const desktopClickText: ToolDefinition<Infer<typeof clickTextArgs>> = {
     const scale = record.source.width / record.image.width;
     const tolerancePx = Math.max(t.options.tolerancePx, (Math.min(m.box.width, m.box.height) / 2) * scale);
     const { source } = t.frames.toSource(call.session, m.centre, record.id);
-    const b = (args.button ?? 'left') as PointerButton;
     const count = args.count ?? 1;
     let o: MoveOutcome;
     try {

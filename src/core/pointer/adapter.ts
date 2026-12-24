@@ -228,7 +228,7 @@ export class PointerAdapterImpl implements PointerAdapter {
   /** A held press (down) or its release (up), owned by the session (§4.2). */
   async button(button: PointerButton, down: boolean, signal: AbortSignal, session?: Session): Promise<void> {
     const facet = this.facet();
-    this.checkButton(facet, button);
+    if (down) this.checkPress(button); else this.checkButton(facet, button);
     const id = `button ${button}`;
     const live = this.host.live();
     const gen = this.host.generation();
@@ -261,7 +261,7 @@ export class PointerAdapterImpl implements PointerAdapter {
    */
   async click(button: PointerButton, count: number, signal: AbortSignal): Promise<void> {
     const facet = this.facet();
-    this.checkButton(facet, button);
+    this.checkPress(button);
     const id = `button ${button}`;
     const live = this.host.live();
     const sig = AbortSignal.any([signal, live]);
@@ -341,12 +341,11 @@ export class PointerAdapterImpl implements PointerAdapter {
 
   /** Press at `from`, move to `to` in steps of at most 64 px, release in a finally block (§5.9). */
   async drag(from: Point, to: Point, button: PointerButton, signal: AbortSignal): Promise<MoveOutcome> {
+    this.checkPress(button);
     const facet = await this.freshFacet(signal);
     if (routeMove(facet.mode(), this.host.config.mode) === 'translated-relative') {
-      this.checkButton(facet, button);
       return this.relative(() => this.translatedDrag(facet, from, to, button, signal));
     }
-    this.checkButton(facet, button);
     const live = this.host.live();
     const sig = AbortSignal.any([signal, live]);
     const map = this.absMap(facet);
@@ -572,6 +571,25 @@ export class PointerAdapterImpl implements PointerAdapter {
     }
     this.host.unreleased([id]);
     throw unknownState(this.host.target, `the ${button} button could not be released; it may still be held on the target`, [id]);
+  }
+
+  /** Refuses a press this target cannot make or that is made already, before anything (a move first) is sent. */
+  checkPress(button: PointerButton): void {
+    const facet = this.facet();
+    this.checkButton(facet, button);
+    const id = `button ${button}`;
+    const t = this.host.target;
+    const held = this.host.gate.held().find((h) => h.id === id);
+    // Where moves carry the button mask, the next pointer event settles an earlier doubt; elsewhere it stands.
+    const doubt = facet.buttonsFollowMove !== true && (this.host.pendingButtons?.() ?? []).includes(id);
+    if (!held && !doubt) return;
+    throw err('INPUT_HELD', `the ${button} button ${held ? 'is already held' : 'may still be held'} on the target, so pressing it again would end that press somewhere else; nothing was sent`, {
+      target: t, cause: 'button_down', input: 'not_sent',
+      next: held
+        ? [{ tool: 'desktop_mouse_click', args: { target: t, action: 'up', button }, why: 'release it where the pointer is' }]
+        : [{ tool: 'desktop_release_all', args: { target: t } }],
+      details: { held: held ? [held] : [id] },
+    });
   }
 
   private checkButton(facet: PointerFacet, button: PointerButton): void {

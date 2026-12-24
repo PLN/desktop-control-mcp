@@ -153,6 +153,65 @@ test('desktop_release_all releases what another session holds', async () => {
   });
 });
 
+test('while one session holds a key or button, input of another is refused before anything is sent; looking and desktop_release_all still work', async () => {
+  await withHarness({}, async (h) => {
+    const b = h.openSession();
+    ok(await h.call('desktop_screenshot', {}));
+    ok(await h.call('desktop_screenshot', {}, b));
+    const refused = async (what: string) => {
+      const sent = h.mock.pointers().length + h.mock.keys().length;
+      for (const [tool, args] of [
+        ['desktop_mouse_click', { x: 200, y: 100 }], ['desktop_mouse_move', { x: 200, y: 100 }], ['desktop_mouse_scroll', { x: 200, y: 100, dy: 1 }],
+        ['desktop_mouse_drag', { fromX: 1, fromY: 1, toX: 9, toY: 9 }], ['desktop_type', { text: 'w' }], ['desktop_key', { key: 'w' }],
+      ] as const) {
+        const r = await h.call(tool, args, b);
+        const e = errorOf(r);
+        assert.deepEqual([e.code, e.cause, e.input], ['INPUT_HELD', 'other_session', 'not_sent'], tool);
+        assert.ok(r.text.includes(`another session holds ${what}`), r.text);
+        assert.match(r.text, /Next: desktop_release_all/);
+      }
+      ok(await h.call('desktop_screenshot', { wake: true }, b));
+      await sleep(50);
+      assert.equal(h.mock.pointers().length + h.mock.keys().length, sent, 'nothing was sent');
+    };
+    ok(await h.call('desktop_mouse_click', { x: 40, y: 40, action: 'down' }));
+    await h.mock.waitFor(() => h.mock.pointers().at(-1)?.mask === 1);
+    await refused('button left');
+    ok(await h.call('desktop_release_all', {}, b));
+    ok(await h.call('desktop_mouse_click', { x: 200, y: 100 }, b));
+
+    ok(await h.call('desktop_key', { key: 'Control', action: 'down' }));
+    await h.mock.waitFor(() => h.mock.keys().length === 1);
+    await refused('key ControlLeft');
+    const n = h.mock.pointers().length;
+    ok(await h.call('desktop_mouse_click', { x: 20, y: 20 }));             // the owner's Ctrl+click is meant
+    await h.mock.waitFor(() => h.mock.pointers().length === n + 3);
+    assert.deepEqual(h.mock.keys(), [kd(XK.Control_L)], 'still held through the click');
+    ok(await h.call('desktop_key', { key: 'Control', action: 'up' }));
+    ok(await h.call('desktop_type', { text: 'w' }, b));
+  });
+});
+
+test('a button that is already down is not pressed again: click, down and drag are refused before the pointer moves', async () => {
+  await withHarness({}, async (h) => {
+    ok(await h.call('desktop_screenshot', {}));
+    ok(await h.call('desktop_mouse_click', { x: 40, y: 40, action: 'down' }));
+    await h.mock.waitFor(() => h.mock.pointers().length === 2);
+    for (const [tool, args] of [
+      ['desktop_mouse_click', { x: 200, y: 100 }], ['desktop_mouse_click', { action: 'down' }], ['desktop_mouse_drag', { fromX: 1, fromY: 1, toX: 9, toY: 9 }],
+    ] as const) {
+      const r = await h.call(tool, args);
+      const e = errorOf(r);
+      assert.deepEqual([e.code, e.cause, e.input], ['INPUT_HELD', 'button_down', 'not_sent']);
+      assert.match(r.text, /Next: desktop_mouse_click \{"target":"lab","action":"up","button":"left"\}/);
+    }
+    ok(await h.call('desktop_mouse_move', { x: 90, y: 40 }));
+    ok(await h.call('desktop_mouse_click', { action: 'up' }));
+    await h.mock.waitFor(() => h.mock.pointers().at(-1)?.mask === 0);
+    assert.deepEqual(h.mock.pointers().slice(1), [{ mask: 1, x: 40, y: 40 }, { mask: 1, x: 90, y: 40 }, { mask: 0, x: 90, y: 40 }]);
+  });
+});
+
 test('an aborted press releases its keys', async () => {
   await withHarness({}, async (h) => {
     const ac = new AbortController();

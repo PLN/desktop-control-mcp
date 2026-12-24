@@ -241,6 +241,8 @@ const desktopScreenshot: ToolDefinition<ScreenshotArgs> = {
   argGates: (args) => (args.wake ? ['input'] : []),
   // wake sends a key: the call then takes the InputGate and pauses keep-awake (§4.2, §6.6).
   sendsInput: (args) => args.wake === true,
+  // Looking is always possible; the wake key itself is refused while another session holds input.
+  allowHeldByOthers: true,
   async run(args, call) {
     const t = need(call.target);
     const req = shotRequestFull(args);
@@ -261,7 +263,7 @@ const keyArgs = f.object({
 });
 const desktopKey: ToolDefinition<Infer<typeof keyArgs>> = {
   name: 'desktop_key',
-  description: `Press a key or a combination of keys (press, the default), or hold and release one key (down, up). A held key belongs to this session and is released when it ends or goes quiet. ${OBSERVE_HINT}`,
+  description: `Press a key or a combination of keys (press, the default), or hold and release one key (down, up). A held key belongs to this session and is released when it ends or goes quiet; until then input from other sessions is refused (INPUT_HELD). ${OBSERVE_HINT}`,
   input: keyArgs, scope: 'target', needs: ['keyboard'], gates: ['input'], stateless: false, readOnly: false,
   sendsInput: () => true,
   async run(args, call) {
@@ -390,6 +392,8 @@ const desktopMouseClick: ToolDefinition<Infer<typeof clickArgs>> = {
     const action = args.action ?? 'click';
     const count = args.count ?? 1;
     if (action !== 'click' && count !== 1) throw err('INVALID_ARGUMENT', 'count applies to action click only', { cause: 'out_of_range', input: 'not_sent' });
+    // Refused before the move: a button that is down already would be dragged there.
+    if (action !== 'up') t.pointer.checkPress(b);
     let o: MoveOutcome | null = null;
     let record: FrameRecord | null = null;
     if (at) {
@@ -497,6 +501,7 @@ const desktopReleaseAll: ToolDefinition<Infer<typeof releaseArgs>> = {
   description: 'Release every held key and mouse button on the target, whoever holds them.',
   input: releaseArgs, scope: 'target', needs: [{ anyOf: ['keyboard', 'pointer'] }], gates: ['input'], stateless: false, readOnly: false,
   sendsInput: () => true,
+  allowHeldByOthers: true,
   async run(_args, call): Promise<ToolResult> {
     const t = need(call.target);
     const all: string[] = [];

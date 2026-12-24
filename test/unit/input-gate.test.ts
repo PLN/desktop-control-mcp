@@ -88,7 +88,7 @@ test('releaseWhere waits its turn in the FIFO', async () => {
   const { g } = gate({ released });
   g.noteHeld('button left', session('a'), true);
   const order: string[] = [];
-  const call = g.run(session('b'), 'busy', async () => { await sleep(30); order.push('call'); }, signal());
+  const call = g.run(session('a'), 'busy', async () => { await sleep(30); order.push('call'); }, signal());
   const rel = g.releaseWhere((h) => h.session === 'a', 'session closed').then(() => order.push('release'));
   await Promise.all([call, rel]);
   assert.deepEqual(order, ['call', 'release']);

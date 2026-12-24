@@ -135,7 +135,7 @@ export class ToolRouterImpl implements ToolRouter {
           // Input is bound to the connection it was admitted on: a lost connection cancels it.
           const opSignal = AbortSignal.any([callSignal, runtime.live()]);
           const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, signal: opSignal, log: this.o.log };
-          result = await runtime.gate.run(session, tool.name, () => { entered = true; return tool.run(parsed, call); }, opSignal);
+          result = await runtime.gate.run(session, tool.name, () => { entered = true; return tool.run(parsed, call); }, opSignal, { allowHeldByOthers: tool.allowHeldByOthers ?? false });
         } finally {
           release?.();
           inputDone();

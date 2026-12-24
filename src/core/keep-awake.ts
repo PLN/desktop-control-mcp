@@ -238,7 +238,7 @@ export class KeepAwakeImpl implements KeepAwake {
     } catch (e) {
       if (e instanceof SkipTurn) { this.lastSkip = e.message; return; }
       const body = toControlError(e).body;
-      if (body.code === 'TARGET_BUSY') { this.lastSkip = body.situation; return; }
+      if (body.code === 'TARGET_BUSY' || body.code === 'INPUT_HELD') { this.lastSkip = body.situation; return; }
       this.lastAction = { at: new Date().toISOString(), input: input || (useMouse ? 'mouse move' : 'key F15'), ok: false, error: `${body.code}${body.cause ? `/${body.cause}` : ''}: ${body.situation}` };
       h.log.warn('keep-awake input failed', { target: h.target, error: this.lastAction.error });
       return;

@@ -12,8 +12,9 @@ export interface InputGate {
   /**
    * FIFO. One input-sending call at a time per target, across all sessions. The caller has passed
    * the TargetLock check and holds connectivity already; fn never connects and never transitions.
+   * Refused with INPUT_HELD while another session holds a key or button, unless allowHeldByOthers.
    */
-  run<T>(session: Session, tool: string, fn: () => Promise<T>, signal: AbortSignal): Promise<T>;
+  run<T>(session: Session, tool: string, fn: () => Promise<T>, signal: AbortSignal, opts?: { allowHeldByOthers?: boolean }): Promise<T>;
   noteHeld(id: string, session: Session, held: boolean): void;
   held(): readonly HeldInput[];
   /** Adds to the estimated time the remote side needs to replay queued input. */
@@ -54,6 +55,8 @@ export interface InputGateOptions {
    * the target is not connected. Reports each hold; a failed one stays held. Must not throw.
    */
   release: (ids: readonly string[], signal: AbortSignal) => Promise<ReleaseResult>;
+  /** Keys and buttons nobody holds that may still be down, with the session that left them so. */
+  leftDown?: () => readonly { id: string; session: string | null }[];
   /** How often abandoned holds are looked for. Default 1000. */
   sweepIntervalMs?: number;
 }
@@ -88,7 +91,7 @@ export class InputGateImpl implements InputGate {
 
   constructor(private readonly o: InputGateOptions) {}
 
-  async run<T>(session: Session, tool: string, fn: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  async run<T>(session: Session, tool: string, fn: () => Promise<T>, signal: AbortSignal, opts: { allowHeldByOthers?: boolean } = {}): Promise<T> {
     const generation = this.o.generation();
     this.touch(session.id);
     await this.enter(`${tool} (session ${session.id})`, this.o.queueWaitMs, signal);
@@ -102,6 +105,7 @@ export class InputGateImpl implements InputGate {
           target: this.o.target, input: 'not_sent', retryable: true,
         });
       }
+      if (!opts.allowHeldByOthers) this.refuseHeldByOthers(session.id);
       return await this.inSlotRun(fn, session.id);
     } finally {
       this.touch(session.id);
@@ -146,6 +150,25 @@ export class InputGateImpl implements InputGate {
   /** True inside the function of the call or transition that holds the slot now. */
   inSlot(): boolean {
     return this.slot.getStore()?.active === true;
+  }
+
+  /**
+   * Input of one session never combines with what another one holds: a click would end its drag, and a
+   * typed "w" would become its Ctrl+W (§4.2). Its own holds are meant to combine.
+   */
+  refuseHeldByOthers(session: string | null): void {
+    const held = this.held().filter((h) => h.session !== session);
+    const left = (this.o.leftDown?.() ?? []).filter((h) => h.session !== session && !held.some((x) => x.id === h.id));
+    if (!held.length && !left.length) return;
+    const what = [
+      ...(held.length ? [`another session holds ${held.map((h) => h.id).join(', ')} on the target`] : []),
+      ...(left.length ? [`${left.map((h) => h.id).join(', ')} may still be down after another session's failed call`] : []),
+    ].join(', and ');
+    throw err('INPUT_HELD', `${what}, and this input would combine with it; nothing was sent`, {
+      target: this.o.target, cause: 'other_session', input: 'not_sent',
+      next: [{ tool: 'desktop_release_all', args: { target: this.o.target }, why: 'releases it, whoever holds it; or wait until that session lets go' }],
+      details: { held, ...(left.length ? { leftDown: left } : {}) },
+    });
   }
 
   /** The session whose call holds the slot this code runs in; null outside a call. */

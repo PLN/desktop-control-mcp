@@ -35,6 +35,8 @@ const desktopClipboardSet: ToolDefinition<Infer<typeof setArgs>> = {
   input: setArgs, scope: 'target', needs: ['clipboard.write'], gates: ['clipboard'], stateless: false, readOnly: false,
   // Inside the InputGate, so it cannot land between another session's set and paste key (§9.2).
   sendsInput: () => true,
+  // Clipboard text combines with no held key or button.
+  allowHeldByOthers: true,
   async run(a, call) {
     const t = need(call.target);
     const r = await t.clipboard.set(a.text, { lossy: a.lossy ?? false }, call.signal);
