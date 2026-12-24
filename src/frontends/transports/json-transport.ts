@@ -15,6 +15,7 @@ interface Internals {
  * closes, and with it the whole response: every screenshot of a session stayed in memory. This drops
  * the entry once the SDK has handed over the POST's last response. No public call does it:
  * closeSSEStream() finds the entry by its request id, which the SDK has forgotten by then.
+ * Remove this class once the pinned SDK has the fix (typescript-sdk issue 2559, pull request 2747).
  */
 export class JsonResponseTransport extends StreamableHTTPServerTransport {
   constructor(options: Omit<NonNullable<ConstructorParameters<typeof StreamableHTTPServerTransport>[0]>, 'enableJsonResponse'>) {
