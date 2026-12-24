@@ -59,7 +59,7 @@ export interface InputGateOptions {
 }
 
 /** The slot an input call or transition occupies, while its function runs (see InputGateImpl.inSlot). */
-interface Slot { active: boolean }
+interface Slot { active: boolean; session: string | null }
 
 interface Waiter {
   name: string;
@@ -102,7 +102,7 @@ export class InputGateImpl implements InputGate {
           target: this.o.target, input: 'not_sent', retryable: true,
         });
       }
-      return await this.inSlotRun(fn);
+      return await this.inSlotRun(fn, session.id);
     } finally {
       this.touch(session.id);
       this.leave();
@@ -148,8 +148,14 @@ export class InputGateImpl implements InputGate {
     return this.slot.getStore()?.active === true;
   }
 
-  private async inSlotRun<T>(fn: () => Promise<T>): Promise<T> {
-    const mark: Slot = { active: true };
+  /** The session whose call holds the slot this code runs in; null outside a call. */
+  slotSession(): string | null {
+    const s = this.slot.getStore();
+    return s?.active ? s.session : null;
+  }
+
+  private async inSlotRun<T>(fn: () => Promise<T>, session: string | null = null): Promise<T> {
+    const mark: Slot = { active: true, session };
     try {
       return await this.slot.run(mark, fn);
     } finally {
@@ -168,6 +174,16 @@ export class InputGateImpl implements InputGate {
     try {
       const ids = [...this.holds.values()].filter(pred).map((h) => h.id);
       return await this.inSlotRun(() => this.releaseLocked(ids, reason, opts.budgetMs));
+    } finally {
+      this.leave();
+    }
+  }
+
+  /** Runs a release of the runtime's own in its turn: like releaseWhere, it does not wait for the drain. */
+  async exclusive<T>(name: string, fn: () => Promise<T>, maxWaitMs = 30_000): Promise<T> {
+    await this.enter(name, maxWaitMs, undefined);
+    try {
+      return await this.inSlotRun(fn);
     } finally {
       this.leave();
     }

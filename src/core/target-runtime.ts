@@ -29,11 +29,24 @@ export const PROBE_CACHE_MS = 5000;
 export const SHUTDOWN_BUDGET_MS = 2000;
 /** Of that budget, what waiting for queued text leaves for the releases. */
 const SHUTDOWN_RELEASE_RESERVE_MS = 500;
+/** While connected, releases in the cleanup record are tried again after these waits, then every heldInputMaxMs. */
+export const OWED_RETRY_MS = [1000, 2000, 5000] as const;
+/** At shutdown a failed release is tried this often, this far apart, within the budget. */
+const SHUTDOWN_RELEASE_TRIES = 3;
+const SHUTDOWN_RETRY_GAP_MS = 100;
 /**
  * A pointer mode switch may re-enumerate a USB device, and the remote side may take seconds to report
  * the new mode (kvmd: up to 10 s after the request, each read bounded on its own).
  */
 export const MODE_SWITCH_BUDGET_MS = 30_000;
+
+/** A key or button that may be down on the target although nobody holds it. */
+interface OwedRelease {
+  /** The session whose input left it behind; null when unknown. */
+  session: string | null;
+  /** Its release needs a pointer position the backend does not have: the next move carries it. */
+  awaitsMove: boolean;
+}
 
 /** Marks the one retry of a read, which may connect inside the backoff window its first attempt opened. */
 const readRetry = new AsyncLocalStorage<TargetRuntimeImpl>();
@@ -73,7 +86,10 @@ export class TargetRuntimeImpl implements TargetHandle {
   private linger: NodeJS.Timeout | null = null;
   private lingerEndsAt: number | null = null;
   private connecting: Promise<void> | null = null;
-  private readonly cleanupRecord = new Set<string>();
+  /** Releases owed to the target: sent on reconnect, and retried while connected (§4.1). */
+  private readonly cleanupRecord = new Map<string, OwedRelease>();
+  private owedTimer: NodeJS.Timeout | null = null;
+  private owedTries = 0;
   private authFailure: { error: ControlError; until: number } | null = null;
   private backoff: { attempts: number; until: number; error: ControlError } | null = null;
   private probeCache: { at: number; value: BackendProbe } | null = null;
@@ -104,7 +120,7 @@ export class TargetRuntimeImpl implements TargetHandle {
       generation: () => this.gen,
       release: (ids, signal) => this.releaseIds(ids, signal),
     });
-    const unreleased = (ids: readonly string[]) => { for (const id of ids) this.cleanupRecord.add(id); };
+    const unreleased = (ids: readonly string[]) => this.noteOwed(ids);
     const cleared = (ids: readonly string[]) => { for (const id of ids) this.cleanupRecord.delete(id); };
     this.frames = new FramePipelineImpl({
       target: this.name, clock, defaults: this.config.screenshot, limitInputPixels: deps.limitInputPixels,
@@ -122,7 +138,7 @@ export class TargetRuntimeImpl implements TargetHandle {
       target: this.name, clock, layout: LAYOUTS.get(this.config.keyboardLayout)!, gate: this.gate,
       keyboard: () => backend.facets.keyboard, unreleased, cleared,
       live: () => this.liveCtl.signal,
-      pendingKeys: () => [...this.cleanupRecord].filter((id) => id.startsWith('key ')),
+      pendingKeys: () => [...this.cleanupRecord.keys()].filter((id) => id.startsWith('key ')),
     });
     this.pointer = new PointerAdapterImpl({
       target: this.name, clock, config: this.config.pointer, gate: this.gate,
@@ -133,7 +149,7 @@ export class TargetRuntimeImpl implements TargetHandle {
       unreleased,
       live: () => this.liveCtl.signal,
       cleared,
-      pendingButtons: () => [...this.cleanupRecord].filter((id) => id.startsWith('button ')),
+      pendingButtons: () => [...this.cleanupRecord.keys()].filter((id) => id.startsWith('button ')),
       layoutRev: () => this.layoutRev_,
       capture: (req, signal) => this.frames.raw(req, signal),
       fidelity: () => backend.facets.screen?.fidelity ?? 'lossless',
@@ -227,8 +243,8 @@ export class TargetRuntimeImpl implements TargetHandle {
     return r;
   }
 
-  /** The reconnect cleanup record: what was held when the connection was lost. */
-  pendingCleanup(): string[] { return [...this.cleanupRecord]; }
+  /** The cleanup record: what was held when the connection was lost, and releases that failed. */
+  pendingCleanup(): string[] { return [...this.cleanupRecord.keys()]; }
 
   /**
    * Connects if needed, finishes reconnect cleanup, and holds the session open until the returned
@@ -355,7 +371,8 @@ export class TargetRuntimeImpl implements TargetHandle {
         this.liveCtl = new AbortController();
         this.pointer.invalidate();
         this.log.info('connected', { target: this.name, generation: this.gen, detail: this.backend.session().detail });
-        await this.replayCleanup();
+        await this.replayCleanup('reconnect cleanup');
+        this.scheduleOwed();
         // A connect whose callers all gave up still closes again by itself.
         if (this.holders === 0) this.startLinger();
       } finally {
@@ -366,17 +383,68 @@ export class TargetRuntimeImpl implements TargetHandle {
     return p;
   }
 
+  /** Adds releases to the cleanup record; on a live connection they are retried from now on. */
+  private noteOwed(ids: readonly string[], session?: string): void {
+    if (!ids.length) return;
+    for (const id of ids) {
+      const owner = session ?? this.gate.held().find((h) => h.id === id)?.session ?? this.gate.slotSession();
+      this.cleanupRecord.set(id, { session: owner, awaitsMove: false });
+    }
+    this.cancelOwed();
+    this.scheduleOwed();
+  }
+
+  /** The owed releases that can be sent on this connection: not those that wait for a pointer move. */
+  private owedNow(): string[] {
+    if (this.backend.session().state !== 'connected') return [];
+    return [...this.cleanupRecord].filter(([, o]) => !o.awaitsMove).map(([id]) => id);
+  }
+
+  private cancelOwed(): void {
+    if (this.owedTimer) clearTimeout(this.owedTimer);
+    this.owedTimer = null;
+    this.owedTries = 0;
+  }
+
   /**
-   * Before acquire resolves for anyone: key-up and button-up for everything in the cleanup record.
-   * An entry leaves the record only when its release was sent.
+   * Nobody holds what is in the cleanup record, so no session's end or silence releases it: while the
+   * connection lives, the runtime tries again by itself (§4.1).
    */
-  private async replayCleanup(): Promise<void> {
+  private scheduleOwed(): void {
+    if (this.owedTimer || this.shuttingDown) return;
+    if (!this.owedNow().length) { this.owedTries = 0; return; }
+    this.owedTimer = setTimeout(() => {
+      this.owedTimer = null;
+      this.owedTries++;
+      void this.releaseOwed('retry');
+    }, OWED_RETRY_MS[this.owedTries] ?? this.config.heldInputMaxMs);
+    this.owedTimer.unref();
+  }
+
+  /** Sends the owed releases in their turn; what fails again stays in the record and is retried. */
+  private async releaseOwed(reason: string): Promise<void> {
+    if (!this.owedNow().length) return;
+    try {
+      await this.gate.exclusive(`release (${reason})`, async () => {
+        if (this.owedNow().length) await this.replayCleanup(reason);
+      });
+    } catch (e) {
+      this.log.warn('could not release input left behind', { target: this.name, reason, error: e });
+    }
+    this.scheduleOwed();
+  }
+
+  /**
+   * Key-up and button-up for everything in the cleanup record: on a new connection before acquire
+   * resolves for anyone, later inside an InputGate slot. An entry leaves the record only when its
+   * release was sent.
+   */
+  private async replayCleanup(reason: string, budgetMs = 2000): Promise<void> {
     if (this.cleanupRecord.size === 0) return;
-    const ids = [...this.cleanupRecord];
     const released: string[] = [];
     const notSent: string[] = [];
-    const signal = AbortSignal.timeout(2000);
-    for (const id of ids) {
+    const signal = AbortSignal.timeout(budgetMs);
+    for (const [id, owed] of [...this.cleanupRecord]) {
       try {
         await this.sendRelease(id, signal);
         this.cleanupRecord.delete(id);
@@ -385,10 +453,11 @@ export class TargetRuntimeImpl implements TargetHandle {
       } catch (e) {
         if (id.startsWith('button ')) this.pointer.noteReleaseOwed(id);
         const ce = toControlError(e, this.deps.redactor);
+        owed.awaitsMove = ce.body.code === 'POINTER_POSITION_UNKNOWN';
         notSent.push(`${id}: ${ce.body.code}${ce.body.cause ? `/${ce.body.cause}` : ''}`);
       }
     }
-    this.log.info('reconnect cleanup: released input held before the connection was lost', { target: this.name, released, notSent });
+    this.log.info('released input left behind', { target: this.name, reason, released, notSent });
   }
 
   /** The InputGate's release path: sends the ups now, or records them when there is no connection. */
@@ -396,7 +465,7 @@ export class TargetRuntimeImpl implements TargetHandle {
     const result: ReleaseResult = { released: [], recorded: [], failed: [] };
     for (const id of ids) {
       if (this.backend.session().state !== 'connected') {
-        this.cleanupRecord.add(id);
+        this.noteOwed([id]);
         result.recorded.push(id);
         continue;
       }
@@ -406,7 +475,7 @@ export class TargetRuntimeImpl implements TargetHandle {
         result.released.push(id);
       } catch (e) {
         if (this.backend.session().state !== 'connected') {
-          this.cleanupRecord.add(id);
+          this.noteOwed([id]);
           result.recorded.push(id);
           continue;
         }
@@ -434,10 +503,11 @@ export class TargetRuntimeImpl implements TargetHandle {
     void lost.stack;
     this.liveCtl.abort(lost);
     this.pointer.invalidate();
-    for (const h of this.gate.takeHolds()) this.cleanupRecord.add(h.id);
+    for (const h of this.gate.takeHolds()) this.noteOwed([h.id], h.session);
+    this.cancelOwed();
     this.probeCache = null;
     this.cancelLinger();
-    this.log.info('disconnected', { target: this.name, error: error ? { code: error.code, cause: error.cause, situation: error.situation } : undefined, cleanup: [...this.cleanupRecord] });
+    this.log.info('disconnected', { target: this.name, error: error ? { code: error.code, cause: error.cause, situation: error.situation } : undefined, cleanup: this.pendingCleanup() });
   }
 
   private startLinger(): void {
@@ -458,12 +528,13 @@ export class TargetRuntimeImpl implements TargetHandle {
     this.linger = null;
     this.lingerEndsAt = null;
     if (this.holders > 0 || this.backend.session().state !== 'connected') return;
-    // Held input postpones the idle disconnect, for as long as its owner is alive (§4.2).
-    if (this.gate.held().length > 0) { this.startLinger(); return; }
+    // Held input postpones the idle disconnect, for as long as its owner is alive (§4.2). So does an
+    // owed release: disconnected, nothing would send it until somebody connects again.
+    if (this.gate.held().length > 0 || this.owedNow().length > 0) { this.startLinger(); return; }
     void this.gate.transition('idle disconnect', async () => {
       // Checked again in the slot: a call may have started, or created a hold, while this waited.
       if (this.holders > 0 || this.connecting || this.linger || this.backend.session().state !== 'connected') return;
-      if (this.gate.held().length > 0) { this.startLinger(); return; }
+      if (this.gate.held().length > 0 || this.owedNow().length > 0) { this.startLinger(); return; }
       await this.backend.disconnect('idle');
       // The next connection starts without a position or an absolute map; status says so now.
       this.pointer.invalidate();
@@ -473,13 +544,27 @@ export class TargetRuntimeImpl implements TargetHandle {
 
   /**
    * Session closed: drop its frames and release what it holds. The release takes its turn behind a
-   * call of the session that is still running, which may be about to create a hold.
+   * call of the session that is still running, which may be about to create a hold. A release that
+   * fails goes to the cleanup record, which is tried again now and then by itself: its owner is gone.
    */
   async closeSession(sessionId: string): Promise<void> {
     this.frames.dropSession(sessionId);
-    await this.gate.releaseWhere((h) => h.session === sessionId, `session ${sessionId} closed`, 30_000, { queueAlways: this.gate.busy() }).catch((e: unknown) => {
+    const reason = `session ${sessionId} closed`;
+    try {
+      const r = await this.gate.releaseWhere((h) => h.session === sessionId, reason, 30_000, { queueAlways: this.gate.busy() });
+      this.disown(r);
+    } catch (e) {
       this.log.warn('could not release input of a closed session', { target: this.name, session: sessionId, error: e });
-    });
+    }
+    await this.releaseOwed(reason);
+  }
+
+  /** Holds whose release failed and whose owner is gone move to the cleanup record. */
+  private disown(r: ReleaseResult): void {
+    for (const f of r.failed) {
+      this.noteOwed([f.id]);
+      this.gate.dropHold(f.id);
+    }
   }
 
   /** Passive (§4.4): connected, the live state; otherwise one unauthenticated look, cached 5 s. */
@@ -583,14 +668,20 @@ export class TargetRuntimeImpl implements TargetHandle {
       this.keepAwake.stop();
       this.shutdownCtl.abort(err('SESSION_LOST', 'the server is shutting down', { target: this.name, retryable: false }));
       this.cancelLinger();
+      this.cancelOwed();
       const deadline = this.deps.clock.now() + SHUTDOWN_BUDGET_MS;
       const left = () => Math.max(1, Math.round(deadline - this.deps.clock.now()));
       try {
         // Text still replaying on the remote side (kvmd print) is waited for too, within the budget;
         // a part of it is kept for the releases.
-        if (this.backend.session().state === 'connected' && (this.gate.busy() || this.gate.held().length > 0 || this.gate.drainRemainingMs() > 0)) {
+        if (this.backend.session().state === 'connected' && (this.gate.busy() || this.gate.held().length > 0 || this.cleanupRecord.size > 0 || this.gate.drainRemainingMs() > 0)) {
           await this.gate.transition('shutdown', async () => {
-            if (this.gate.held().length > 0) await this.gate.releaseNow(() => true, 'shutdown', left());
+            if (this.gate.held().length > 0) this.disown(await this.gate.releaseNow(() => true, 'shutdown', left()));
+            // What the calls just aborted could not release is in the cleanup record; this is its last chance.
+            for (let i = 0; i < SHUTDOWN_RELEASE_TRIES && this.owedNow().length > 0; i++) {
+              if (i > 0) await this.deps.clock.sleep(Math.min(SHUTDOWN_RETRY_GAP_MS, left()));
+              await this.replayCleanup('shutdown', left());
+            }
           }, { maxWaitMs: left(), held: 'keep', signal: AbortSignal.timeout(left()), drainDeadline: deadline - SHUTDOWN_RELEASE_RESERVE_MS });
         }
       } catch (e) {

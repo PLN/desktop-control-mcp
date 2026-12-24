@@ -38,7 +38,7 @@ export interface PointerHost {
   epoch(): number;
   /** Aborts when the connection this call runs on is lost (see KeyboardHost.live). */
   live(): AbortSignal;
-  /** Buttons whose release could not be written go to the reconnect cleanup record (§4.1). */
+  /** Buttons whose release could not be written go to the cleanup record (see KeyboardHost.unreleased). */
   unreleased(ids: readonly string[]): void;
   /**
    * Buttons in the reconnect cleanup record: a press whose arrival is unknown, or a release that could not
@@ -236,7 +236,7 @@ export class PointerAdapterImpl implements PointerAdapter {
       await facet.button(button, down, AbortSignal.any([signal, live]));
     } catch (e) {
       if (down && !notSent(e)) {
-        // The press may have arrived: whatever happens next, it is released on reconnect.
+        // The press may have arrived. The caller was not told it is held, so it is released.
         this.host.unreleased([id]);
         throw partial(e, true, 'unknown');
       }
@@ -248,8 +248,9 @@ export class PointerAdapterImpl implements PointerAdapter {
     }
     this.host.gate.noteInput('pointer');
     this.owed.delete(id);
-    // A release that was written settles every earlier doubt about this button.
-    if (!down) this.host.cleared([id]);
+    // A release that was written settles every earlier doubt about this button; so does a press that is
+    // held on purpose now, which an earlier doubt must not release.
+    if (!down || session) this.host.cleared([id]);
     if (session) this.host.gate.noteHeld(id, session, down);
   }
 
@@ -563,6 +564,7 @@ export class PointerAdapterImpl implements PointerAdapter {
     if (!live.aborted) {
       try {
         await facet.button(button, false, cleanupSignal());
+        this.host.cleared([id]);
         return;
       } catch {
         this.owed.add(id);

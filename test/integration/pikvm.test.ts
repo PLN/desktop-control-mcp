@@ -588,6 +588,57 @@ test('a failed button-up is not cleared by a later move on PiKVM; an uncertain k
   }
 });
 
+test('a key left down by a failed request is released by itself, when the session closes, and at shutdown, without another call', async () => {
+  const down = (q: Record<string, string>) => q.state === 'true';
+  /** kvmd fails the next n matching key requests: after applying a key-down, before applying a key-up. */
+  const failNext = (h: KvmHarness, n: number, match: (q: Record<string, string>) => boolean) => {
+    h.kvm.inputFault = (p, q) => (p.endsWith('send_key') && match(q) && n-- > 0 ? (down(q) ? 'after' : 'before') : null);
+  };
+  const uncertainDown = async (h: KvmHarness) => {
+    failNext(h, 1, down);
+    assert.equal(errorOf(await h.call('desktop_key', { key: 'ControlLeft', action: 'down' })).code, 'INPUT_STATE_UNKNOWN');
+  };
+  const failedUp = async (h: KvmHarness) => {
+    failNext(h, 1, (q) => !down(q) && q.key === 'ControlLeft');
+    assert.equal(errorOf(await h.call('desktop_key', { key: 'Ctrl+C' })).code, 'INPUT_STATE_UNKNOWN');
+  };
+  const heldKeyWhoseReleaseFails = async (h: KvmHarness) => {
+    ok(await h.call('desktop_key', { key: 'ControlLeft', action: 'down' }));
+    failNext(h, 1, (q) => !down(q));
+  };
+  for (const [name, leaveDown] of Object.entries({ uncertainDown, failedUp, heldKeyWhoseReleaseFails })) {
+    for (const end of ['session close', 'shutdown', 'retry'] as const) {
+      if (end === 'retry' && leaveDown === heldKeyWhoseReleaseFails) continue;       // held on purpose: nothing to retry
+      const h = await startKvm();
+      try {
+        await leaveDown(h);
+        assert.deepEqual([...h.kvm.keysDown], ['ControlLeft'], name);
+        if (end === 'session close') await h.session.close();
+        else if (end === 'shutdown') await h.core.shutdown();
+        else for (let i = 0; i < 100 && h.kvm.keysDown.size > 0; i++) await sleep(30);
+        assert.deepEqual([...h.kvm.keysDown], [], `${name}, ${end}`);
+        assert.deepEqual(h.core.runtimes.get('kvm')!.pendingCleanup(), [], `${name}, ${end}`);
+      } finally {
+        await h.close();
+      }
+    }
+  }
+});
+
+test('a key held on purpose after a failed release is not released by the retry', async () => {
+  const h = await startKvm();
+  try {
+    let n = 1;
+    h.kvm.inputFault = (p, q) => (p.endsWith('send_key') && q.state === 'false' && q.key === 'ControlLeft' && n-- > 0 ? 'before' : null);
+    errorOf(await h.call('desktop_key', { key: 'Ctrl+C' }));
+    ok(await h.call('desktop_key', { key: 'ControlLeft', action: 'down' }));
+    await sleep(1300);                                 // past the first retry
+    assert.deepEqual([...h.kvm.keysDown], ['ControlLeft']);
+  } finally {
+    await h.close();
+  }
+});
+
 test('media: parameters that did not take leave the drive disconnected, and an ejected drive is described as disconnected', async () => {
   const h = await startKvm();
   try {

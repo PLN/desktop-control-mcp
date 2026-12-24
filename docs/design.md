@@ -832,6 +832,12 @@ export interface TargetRuntime extends TargetHandle {
   record (harmless when the remote side already released them). Connection failures back off per target
   (1 s, 2 s, 5 s, then 15 s) so a dead target costs one fast error per call, not a connect timeout
   each.
+- **Releases that fail while connected** (a kvmd request that times out or answers 500) go into the same
+  record: a key-down or press whose arrival is unknown, and a key-up or button-up that could not be sent.
+  Nobody holds these, so the runtime sends their releases itself: after 1 s, 2 s and 5 s, then every
+  `heldInputMaxMs`; and at once when a session closes and at shutdown. Until then they postpone the idle
+  disconnect. A release that lacks only a pointer position (RFB after a reconnect) is not retried: the
+  next move carries it.
 - **Authentication failures are never retried automatically.** VNC servers block an address after
   repeated failures. `AUTH_FAILED` is cached for 30 s: calls in that window fail at once with the same
   error and `retryAfterMs`.

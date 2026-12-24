@@ -24,9 +24,12 @@ export interface KeyboardHost {
    * the next: what it would have released goes to the reconnect cleanup record instead.
    */
   live(): AbortSignal;
-  /** Keys whose release could not be written go to the reconnect cleanup record (§4.1). */
+  /**
+   * Keys whose release could not be written go to the cleanup record (§4.1): released on reconnect, and
+   * while the connection lives by retries, the end of a session, and shutdown.
+   */
   unreleased(ids: readonly string[]): void;
-  /** Keys whose release was written after all: they leave the reconnect cleanup record. */
+  /** Keys whose state is known again (released, or held by a session): they leave the cleanup record. */
   cleared?(ids: readonly string[]): void;
   /**
    * Keys in the reconnect cleanup record: a key-down whose arrival is unknown, or a key-up that could
@@ -75,6 +78,7 @@ export class KeyboardServiceImpl implements KeyboardService {
       this.host.unreleased(stuck);
       throw unknownState(this.host.target, `could not release ${stuck.join(', ')}; they may still be held on the target`, stuck);
     }
+    this.host.cleared?.(pressed.map((code) => `key ${code}`));
     if (failure) throw partial(failure, pressed.length > 0);
     return { keys: codes };
   }
@@ -87,7 +91,7 @@ export class KeyboardServiceImpl implements KeyboardService {
       await this.facet().key({ code, down: true }, AbortSignal.any([signal, live]));
     } catch (e) {
       if (notSent(e)) throw e;
-      // The key-down may have arrived: whatever happens next, it is released on reconnect.
+      // The key-down may have arrived. The caller was not told it is held, so it is released.
       this.host.unreleased([id]);
       throw partial(e, true, 'unknown');
     }
@@ -97,6 +101,7 @@ export class KeyboardServiceImpl implements KeyboardService {
     }
     this.host.gate.noteInput('keyboard');
     this.host.gate.noteHeld(id, session, true);
+    this.host.cleared?.([id]);              // held on purpose now: an earlier doubt must not release it
     return { key: code };
   }
 
@@ -113,6 +118,7 @@ export class KeyboardServiceImpl implements KeyboardService {
     }
     this.host.gate.noteInput('keyboard');
     this.host.gate.noteHeld(`key ${code}`, session, false);
+    this.host.cleared?.([`key ${code}`]);
     return { key: code };
   }
 
