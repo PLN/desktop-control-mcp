@@ -55,6 +55,7 @@ export interface ShotRequest {
   display?: string;                            // a display name or "all"; default: the target's defaultDisplay
   /** A rectangle in pixels of frameId (or of the session's default frame) to show enlarged. */
   region?: Rect;
+  /** Without a region: the display this frame shows. A display that is not the frame's is refused. */
   frameId?: string;
   maxWidth?: number;
   maxHeight?: number;

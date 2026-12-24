@@ -9,7 +9,7 @@ import { convergenceError } from './core.js';
 import { f, type Infer } from '../../core/schema.js';
 import { DEFAULT_WAIT_MS, MAX_WAIT_MS, waitFor, type WaitCondition } from '../../core/wait.js';
 import {
-  afterInput, display, frameId, need, observe, OBSERVE_HINT, observeAfter, regionShape, shotRequest, target,
+  afterInput, display, need, observe, OBSERVE_HINT, observeAfter, regionShape, shotRequest, target, viewFrameId,
 } from './common.js';
 
 /** How much recognised text TEXT_NOT_FOUND carries (§6.4). */
@@ -62,7 +62,7 @@ function viewName(rec: FrameRecord): string {
 /* ---- desktop_read_text ------------------------------------------------------------------------ */
 
 const readArgs = f.object({
-  target, display, region, frameId,
+  target, display, region, frameId: viewFrameId,
   detail: f.optional(f.literal('text', 'words')),
   langs,
 });
@@ -103,7 +103,7 @@ const clickTextArgs = f.object({
   nth: f.optional(f.int({ min: 1, max: 100, description: 'Which match to click, 1 for the first in reading order, when the text appears more than once' })),
   button: f.optional(f.literal('left', 'middle', 'right')),
   count: f.optional(f.int({ min: 1, max: 3, description: '2 for a double click' })),
-  display, region, frameId, langs, observe,
+  display, region, frameId: viewFrameId, langs, observe,
 });
 function matchLine(m: TextMatch, i: number): string {
   return `${i + 1}. ${JSON.stringify(m.words.join(' '))} at (${m.centre.x}, ${m.centre.y})`;
@@ -182,7 +182,7 @@ const waitArgs = f.object({
   changed: f.optional(f.boolean({ description: 'true: wait until the picture differs from the first look' })),
   picture: f.optional(f.boolean({ description: 'true: wait until the display shows a picture (not black, not asleep)' })),
   timeoutMs: f.optional(f.int({ min: 0, max: MAX_WAIT_MS, description: `Default ${DEFAULT_WAIT_MS}, at most ${MAX_WAIT_MS}` })),
-  display, region, frameId, langs,
+  display, region, frameId: viewFrameId, langs,
 });
 type WaitArgs = Infer<typeof waitArgs>;
 

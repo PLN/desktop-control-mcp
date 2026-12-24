@@ -1552,6 +1552,7 @@ export interface ShotRequest {
   display?: string;                            // a display name or "all"; default: the target's defaultDisplay
   /** A rectangle in pixels of frameId (or of the session's default frame) to show enlarged. */
   region?: Rect;
+  /** Without a region: the display this frame shows. A display that is not the frame's is refused. */
   frameId?: string;
   maxWidth?: number;
   maxHeight?: number;
@@ -1638,6 +1639,10 @@ and making "which display" part of every frame request.
   leaves its screen flags unused; the server does not guess a primary monitor from position or order.
 - Per call, `display: "<name>"` selects one and `display: "all"` the whole framebuffer. A name that
   is not in the layout is `DISPLAY_UNKNOWN`, listing the names that are.
+- **`frameId` selects too.** On the tools that look (`desktop_screenshot`, and those of §6.4), a `frameId`
+  without a `region` means the display that frame shows. A `display` next to a `frameId`, or next to a
+  `region` (which refers to a frame), must be that frame's display; anything else is `INVALID_ARGUMENT`,
+  cause `display_mismatch`, rather than a guess at which of the two was meant.
 - A display frame is an ordinary `FrameRecord` whose `source` is the display rectangle. Clicking in it
   needs nothing new: the frame's origin carries the offset. The pointer adapter's *viewport* (§5.5) is
   the whole framebuffer, not the display, so moving between displays of one framebuffer is an ordinary
@@ -3035,7 +3040,7 @@ Rules:
 
 | Code | Causes (`cause`) | Typical `next` |
 |---|---|---|
-| `INVALID_ARGUMENT` | `unknown_field`, `out_of_range`, `outside_image`, `confirm_required`, `horizontal_scroll_unsupported`, `button_unsupported`, `combo_not_allowed`, `needs_server` | — |
+| `INVALID_ARGUMENT` | `unknown_field`, `out_of_range`, `outside_image`, `confirm_required`, `horizontal_scroll_unsupported`, `button_unsupported`, `combo_not_allowed`, `needs_server`, `display_mismatch` | — |
 | `TARGET_UNKNOWN` | — | `desktop_targets` |
 | `CAPABILITY_UNAVAILABLE` | `no_facet`, `serial_console`, `not_wired` | — |
 | `DISARMED` | `target_flag`, `session_ceiling` | — |

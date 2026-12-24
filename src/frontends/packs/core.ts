@@ -9,7 +9,7 @@ import { err, isControlError, override, toControlError } from '../../core/errors
 import { isBlankRect } from '../../core/frames/pipeline.js';
 import { f, type Infer } from '../../core/schema.js';
 import {
-  afterInput, COORDS, display, frameId, need, observe, OBSERVE_HINT, observeAfter, regionShape, shotJson, shotLine, shotRequest, target,
+  afterInput, COORDS, display, frameId, need, observe, OBSERVE_HINT, observeAfter, regionShape, shotJson, shotLine, shotRequest, target, viewFrameId,
 } from './common.js';
 
 const coord = (d: string) => f.optional(f.int({ min: 0, max: 65535, description: d }));
@@ -136,7 +136,7 @@ const screenshotArgs = f.object({
   target,
   display,
   region: f.optional(f.describe(regionShape, 'A rectangle in pixels of frameId (or your latest screenshot) to show enlarged')),
-  frameId,
+  frameId: viewFrameId,
   maxWidth: f.optional(f.int({ min: 16, max: 4096 })),
   maxHeight: f.optional(f.int({ min: 16, max: 4096 })),
   format: f.optional(f.literal('jpeg', 'png', 'webp')),
@@ -192,7 +192,7 @@ async function screenshotWithWake(t: TargetHandle, args: ScreenshotArgs, req: Re
   // press it again (§4.2). Polling and the final screenshot share one WAKE_WAIT_MS budget.
   try {
     // Blankness is judged over the display, never over a zoomed region of it (§6.5).
-    const view = shotRequest({ display: first?.record.display ?? args.display });
+    const view = first ? shotRequest({ display: first.record.display }) : shotRequest({ display: args.display, frameId: args.frameId });
     const pollUntil = AbortSignal.any([call.signal, AbortSignal.timeout(WAKE_WAIT_MS - WAKE_FINAL_MS)]);
     let woke = false;
     while (!woke) {

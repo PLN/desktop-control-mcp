@@ -169,6 +169,37 @@ test('TEXT_AMBIGUOUS on the right display offers no ready-made click that would 
   assert.equal(h.mock.pointers().length, 0, 'nothing was sent');
 }, { displays: [{ name: 'left', x: 0, y: 0, width: 160, height: 200 }, { name: 'right', x: 160, y: 0, width: 160, height: 200 }], defaultDisplay: 'left' }));
 
+test('a frameId alone means the display it shows, and a display that contradicts the frame is refused', () => withOcr(async (h) => {
+  h.mock.paint({ x: 20, y: 10, width: 40, height: 12 }, BLUE);
+  h.mock.paint({ x: 200, y: 100, width: 40, height: 12 }, BLUE2);
+  h.mock.paint({ x: 200, y: 150, width: 40, height: 12 }, GREEN);
+  const frame = (r: { structured?: Record<string, unknown> }) => (r.structured as { frameId: string }).frameId;
+  const right = frame(ok(await h.call('desktop_screenshot', { display: 'right' })));
+  const left = frame(ok(await h.call('desktop_screenshot', {})));
+
+  ok(await h.call('desktop_click_text', { text: 'save', frameId: right }));
+  assert.deepEqual([h.mock.pointers().at(-1)!.x, h.mock.pointers().at(-1)!.y], [220, 106], 'the word on the right display, not the one on the default');
+  assert.equal(ok(await h.call('desktop_read_text', { frameId: right })).text, 'Save\nDone');
+  ok(await h.call('desktop_wait_for', { text: 'done', frameId: right, timeoutMs: 1000 }));
+  assert.equal((ok(await h.call('desktop_screenshot', { frameId: right })).structured as { display: string }).display, 'right');
+
+  const sent = h.mock.pointers().length;
+  const region = { x: 30, y: 90, width: 100, height: 40 };
+  for (const [tool, args] of [
+    ['desktop_click_text', { text: 'save', display: 'left', region, frameId: right }],
+    ['desktop_click_text', { text: 'save', display: 'right', frameId: left }],
+    ['desktop_read_text', { display: 'left', region, frameId: right }],
+    ['desktop_wait_for', { text: 'save', display: 'left', region, frameId: right, timeoutMs: 1000 }],
+    ['desktop_screenshot', { display: 'left', region, frameId: right }],
+  ] as const) {
+    const e = errorOf(await h.call(tool, args));
+    assert.deepEqual([e.code, e.cause], ['INVALID_ARGUMENT', 'display_mismatch'], tool);
+  }
+  assert.equal(h.mock.pointers().length, sent, 'nothing was clicked');
+  ok(await h.call('desktop_click_text', { text: 'save', display: 'right', region, frameId: right }));
+  assert.equal(h.mock.pointers().at(-1)!.x, 220, 'a display that agrees with the frame is fine');
+}, { displays: [{ name: 'left', x: 0, y: 0, width: 160, height: 200 }, { name: 'right', x: 160, y: 0, width: 160, height: 200 }], defaultDisplay: 'left' }));
+
 test('click_text on a display too large to read is refused before the router connects', () => withOcr(async (h) => {
   const e = errorOf(await h.call('desktop_click_text', { text: 'File' }));
   assert.equal(e.code, 'OCR_REGION_TOO_LARGE');

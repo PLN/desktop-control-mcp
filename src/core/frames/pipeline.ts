@@ -89,18 +89,26 @@ export class FramePipelineImpl implements FramePipeline {
 
   /**
    * Where a request points before the capture: a region mapped through its frame, or a display of
-   * the layout as it stands now. The rectangle tells the capture what must be fresh.
+   * the layout as it stands now. The rectangle tells the capture what must be fresh. A frameId
+   * without a region means the display that frame shows; a display that contradicts the frame is
+   * refused, because following either one would look, or click, where the caller did not mean (§6.3).
    */
-  private locate(session: Session, req: ShotRequest): { regionSrc: { source: Rect; record: FrameRecord } | null; display: { name: string; rect: Rect | undefined } | null } {
+  private locate(session: Session, req: ShotRequest): { regionSrc: { source: Rect; record: FrameRecord } | null; display: { name: string; rect: Rect | undefined } | null; from: FrameRecord | null } {
     const regionSrc = req.region ? this.rectToSource(session, req.region, req.frameId) : null;
-    if (regionSrc) return { regionSrc, display: null };
+    const from = regionSrc?.record ?? (req.frameId !== undefined ? this.usable(session, req.frameId) : null);
+    if (from && req.display !== undefined && req.display !== from.display) {
+      throw err('INVALID_ARGUMENT', `display "${req.display}" contradicts ${req.frameId !== undefined ? 'frameId' : 'the region, which refers to your latest screenshot,'} ${from.id}: that frame shows display "${from.display}"; leave out display, or name a frame of display "${req.display}"`, {
+        target: this.host.target, cause: 'display_mismatch', input: 'not_sent', details: { display: req.display, frameId: from.id, frameDisplay: from.display },
+      });
+    }
+    if (regionSrc) return { regionSrc, display: null, from };
     try {
-      return { regionSrc, display: this.pickDisplay(req.display, this.displays()) };
+      return { regionSrc, display: this.pickDisplay(from?.display ?? req.display, this.displays()), from };
     } catch (e) {
       // Before the first frame the reported layout is not known yet: a name it may hold (d2) is
       // looked up once the capture has brought it, and the whole framebuffer is captured.
       if (req.display !== undefined && this.host.screen()?.size() == null && isControlError(e) && e.body.code === 'DISPLAY_UNKNOWN') {
-        return { regionSrc, display: { name: req.display, rect: undefined } };
+        return { regionSrc, display: { name: req.display, rect: undefined }, from };
       }
       throw e;
     }
@@ -120,7 +128,7 @@ export class FramePipelineImpl implements FramePipeline {
       if (!source) throw err('DISPLAY_LAYOUT_MISMATCH', 'the requested rectangle lies outside the screen', { target: this.host.target, next: [{ tool: 'desktop_status', args: { target: this.host.target } }] });
       return { name: located.regionSrc.record.display, source };
     }
-    const d = this.pickDisplay(req.display, this.layoutFor({ width: frame.width, height: frame.height }));
+    const d = this.pickDisplay(located.from?.display ?? req.display, this.layoutFor({ width: frame.width, height: frame.height }));
     const source = d.rect ?? full;
     // What the capture re-read: the asked rectangle as the connection clips it to the framebuffer
     // (all of it when nothing is left), or every pixel when the frame is of a new epoch, whose
@@ -155,7 +163,7 @@ export class FramePipelineImpl implements FramePipeline {
         ? (screen.size() ? this.displayRect(located.regionSrc.record.display, screen.size()!) ?? undefined : undefined)
         : (located.regionSrc?.source ?? located.display?.rect);
       const { frame, generation, layoutRev } = await this.captureTagged(screen, this.captureRequest(req, captureRect), signal);
-      if (located.regionSrc) this.checkRegionSource(located.regionSrc.record, generation, frame.epoch, layoutRev);
+      if (located.from) this.checkSource(located.from, generation, frame.epoch, layoutRev);
       const { name, source } = this.settle(req, located, frame, epochBefore);
       const format = req.format ?? this.host.defaults.format;
       const quality = req.quality ?? this.host.defaults.quality;
@@ -214,7 +222,7 @@ export class FramePipelineImpl implements FramePipeline {
       }
       const epochBefore = this.host.epoch();
       const { frame, generation, layoutRev } = await this.captureTagged(screen, this.captureRequest(req, located.regionSrc?.source ?? located.display?.rect), signal);
-      if (located.regionSrc) this.checkRegionSource(located.regionSrc.record, generation, frame.epoch, layoutRev);
+      if (located.from) this.checkSource(located.from, generation, frame.epoch, layoutRev);
       const { name, source } = this.settle(req, located, frame, epochBefore);
       if (opts.maxPixels !== undefined) this.checkPixels(session, source, opts.maxPixels);
       const data = new Uint8Array(source.width * source.height * 4);
@@ -344,15 +352,15 @@ export class FramePipelineImpl implements FramePipeline {
   }
 
   /**
-   * A region was mapped to source pixels through a frame checked before the capture. The capture
-   * may have waited for a reconnect, a resize or a layout change: then the mapping addresses a
-   * different screen, and the region is refused rather than shown from the wrong place.
+   * A region was mapped to source pixels, or a display chosen, through a frame checked before the
+   * capture. The capture may have waited for a reconnect, a resize or a layout change: then the frame
+   * addresses a different screen, and the request is refused rather than shown from the wrong place.
    */
-  private checkRegionSource(record: FrameRecord, generation: number, epoch: number, layoutRev: number): void {
+  private checkSource(record: FrameRecord, generation: number, epoch: number, layoutRev: number): void {
     const t = this.host.target;
-    if (record.generation !== generation) throw stale(t, 'reconnected', 'the connection was re-established since the frame the region refers to');
-    if (record.epoch !== epoch) throw stale(t, 'resized', 'the screen was resized since the frame the region refers to');
-    if (record.layoutRev !== layoutRev) throw stale(t, 'layout_changed', 'the display layout changed since the frame the region refers to');
+    if (record.generation !== generation) throw stale(t, 'reconnected', `the connection was re-established since frame ${record.id}`);
+    if (record.epoch !== epoch) throw stale(t, 'resized', `the screen was resized since frame ${record.id}`);
+    if (record.layoutRev !== layoutRev) throw stale(t, 'layout_changed', `the display layout changed since frame ${record.id}`);
   }
 
   private requireScreen(): ScreenFacet {

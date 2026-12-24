@@ -9,7 +9,9 @@ import { f, type Infer } from '../../core/schema.js';
 
 export const target = f.optional(f.string({ pattern: TARGET_NAME, description: 'Target name; omit for the default target' }));
 export const frameId = f.optional(f.string({ pattern: FRAME_ID_PATTERN, description: 'The frame the coordinates refer to; default: your latest screenshot of this target' }));
-export const display = f.optional(f.string({ maxLength: 32, description: 'A display name, or "all" for the whole framebuffer; default: the target\'s default display' }));
+/** The same field on tools that look at a display or region. */
+export const viewFrameId = f.optional(f.string({ pattern: FRAME_ID_PATTERN, description: 'The frame region refers to; default: your latest screenshot of this target. Without region: look at the display this frame shows' }));
+export const display = f.optional(f.string({ maxLength: 32, description: 'A display name, or "all" for the whole framebuffer; default: the display of frameId, else the target\'s default display' }));
 export const regionShape = f.object({
   x: f.int({ min: 0 }), y: f.int({ min: 0 }), width: f.int({ min: 1 }), height: f.int({ min: 1 }),
 }, { description: 'A rectangle in pixels of frameId (or your latest screenshot)' });
