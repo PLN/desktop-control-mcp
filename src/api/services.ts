@@ -201,6 +201,12 @@ export interface PointerAdapter {
    * down: a second press would end that drag. Sends nothing.
    */
   checkPress(button: PointerButton): void;
+  /**
+   * Before a button or wheel event without coordinates: when the target reported the pointer somewhere
+   * else since the last command, that is where it is, and the event goes there, as a nudge starts there
+   * (§5.8). True when a pointer event was sent for it.
+   */
+  followReported(signal: AbortSignal): Promise<boolean>;
   /** Throws INVALID_ARGUMENT for a wheel movement this target cannot make. Sends nothing. */
   checkScroll(by: Delta): void;
   /** Releases every held button on the target, whoever holds it. Runs inside an InputGate slot. */

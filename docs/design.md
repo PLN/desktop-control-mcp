@@ -1479,6 +1479,8 @@ across the whole desktop. With a button held, translated moves are open-loop and
 
 - `button()` acts at the current position. A click tool is `moveTo` (verified when translated), then
   down, a 40 ms hold, up. A double click repeats down and up after 80 ms without moving.
+- A click, `down`, `up` or scroll without coordinates acts where the pointer is, by the rule of §5.8: at
+  `reportedPosition()` when it is newer than the last command, otherwise at the last commanded position.
 - `down` and `up` as separate tool actions record the button as held, with its owning session (§4.2).
 - **A drag** is one call, and the adapter guarantees the release:
   1. `moveTo(from)`. On a translated pointer this is verified, and it happens *before* the press.

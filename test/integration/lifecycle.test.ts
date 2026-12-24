@@ -318,6 +318,32 @@ test('a press at a reported position survives a live resize: release_all release
   });
 });
 
+test('a click or scroll without coordinates goes to a reported position newer than the last command', async () => {
+  await withHarness({ vnc: { pointerPos: true } }, async (h) => {
+    ok(await h.call('desktop_screenshot', {}));
+    const report = async (x: number, y: number) => {
+      await h.mock.sendUpdate([{ kind: 'pointerpos', x, y }]);
+      await until(() => runtime(h).backend.facets.pointer?.reportedPosition?.()?.at.x === x);
+    };
+    const eventsOf = async (tool: string, args: Record<string, unknown>) => {
+      const before = h.mock.pointers().length;
+      ok(await h.call(tool, args));
+      await sleep(50);
+      return h.mock.pointers().slice(before);
+    };
+    ok(await h.call('desktop_mouse_move', { x: 10, y: 10 }));
+    for (const [x, tool, args] of [[100, 'desktop_mouse_click', {}], [120, 'desktop_mouse_click', {}], [140, 'desktop_mouse_scroll', { dy: 1 }]] as const) {
+      await report(x, 50);                                                 // a person moved the mouse
+      const sent = await eventsOf(tool, args);
+      assert.ok(sent.some((p) => p.mask !== 0), tool);
+      assert.ok(sent.every((p) => p.x === x && p.y === 50), `${tool}: ${JSON.stringify(sent)}`);
+    }
+    await report(200, 50);
+    assert.ok((await eventsOf('desktop_mouse_click', { x: 30, y: 30 })).every((p) => p.x === 30), 'coordinates win');
+    assert.ok((await eventsOf('desktop_mouse_click', {})).every((p) => p.x === 30), 'the report is older than that click');
+  });
+});
+
 test('a region screenshot during which the display layout changes is refused as stale', async () => {
   await withHarness({}, async (h) => {
     ok(await h.call('desktop_screenshot', {}));

@@ -225,6 +225,22 @@ export class PointerAdapterImpl implements PointerAdapter {
     return { path: 'synthesized-absolute', position: to, confidence: 'commanded', uncertaintyPx: map ? map.residualPx : 0, notes };
   }
 
+  /** The rule of §5.8 for a button or wheel event without coordinates (PointerAdapter.followReported). */
+  async followReported(signal: AbortSignal): Promise<boolean> {
+    const facet = this.facet();
+    const report = facet.reportedPosition?.() ?? null;
+    if (!report || routeMove(facet.mode(), this.host.config.mode) !== 'native-absolute') return false;
+    const command = this.trackState.lastCommand(this.host.generation(), this.host.epoch());
+    if (!command) {
+      // The backend acts at the reported position itself. Noted, so that a later report is seen as newer.
+      this.trackState.commanded(report.at, this.host.clock.now(), this.host.generation(), this.host.epoch(), report.seq);
+      return false;
+    }
+    if (report.seq <= command.reportedSeq || (report.at.x === command.pos.x && report.at.y === command.pos.y)) return false;
+    await this.sendAbsolute(facet, report.at, this.sig(signal), this.absMap(facet));
+    return true;
+  }
+
   /** A held press (down) or its release (up), owned by the session (§4.2). */
   async button(button: PointerButton, down: boolean, signal: AbortSignal, session?: Session): Promise<void> {
     const facet = this.facet();

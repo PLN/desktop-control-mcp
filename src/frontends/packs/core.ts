@@ -409,7 +409,8 @@ const desktopMouseClick: ToolDefinition<Infer<typeof clickArgs>> = {
       }
       stillCurrent(t, call, record);
     }
-    await afterInput(o !== null, () => action === 'click'
+    const moved = o !== null || await t.pointer.followReported(call.signal);
+    await afterInput(moved, () => action === 'click'
       ? t.pointer.click(b, count, call.signal)
       : t.pointer.button(b, action === 'down', call.signal, call.session));
     const pos = o ? imagePos(t, record, o.position) : null;
@@ -453,6 +454,8 @@ const desktopMouseScroll: ToolDefinition<Infer<typeof scrollArgs>> = {
         throw convergenceError(e, t, m.record, null);
       }
       moved = true;
+    } else {
+      moved = await t.pointer.followReported(call.signal);
     }
     await afterInput(moved, () => t.pointer.scroll({ dx, dy: args.dy }, call.signal));
     return observeAfter(args.observe, t, call, { text: `${t.name}: sent ${Math.abs(args.dy) + Math.abs(dx)} wheel detents (dy ${args.dy}${dx ? `, dx ${dx}` : ''}).`, structured: { target: t.name, dy: args.dy, dx } });
