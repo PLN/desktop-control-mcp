@@ -406,15 +406,19 @@ export class FramePipelineImpl implements FramePipeline {
           target: t, cause: 'evicted', input: 'not_sent', next: [{ tool: 'desktop_screenshot', args: { target: t } }],
         });
       }
-      throw err('FRAME_UNKNOWN', 'there is no screenshot to take coordinates from yet: take one first', {
-        target: t, cause: 'no_default_frame', input: 'not_sent', next: [{ tool: 'desktop_screenshot', args: { target: t } }],
-      });
+      throw noDefaultFrame(t);
     }
     if (record.generation !== this.host.generation()) throw stale(t, 'reconnected', `frame ${record.id} was taken before the connection was re-established`);
     if (record.epoch !== this.host.epoch()) throw stale(t, 'resized', `the screen was resized since frame ${record.id}`);
     if (record.layoutRev !== this.host.layoutRev()) throw stale(t, 'layout_changed', `the display layout changed since frame ${record.id}`);
     return record;
   }
+}
+
+export function noDefaultFrame(target: string) {
+  return err('FRAME_UNKNOWN', 'there is no screenshot to take coordinates from yet: take one first', {
+    target, cause: 'no_default_frame', input: 'not_sent', next: [{ tool: 'desktop_screenshot', args: { target } }],
+  });
 }
 
 function stale(target: string, cause: string, situation: string) {

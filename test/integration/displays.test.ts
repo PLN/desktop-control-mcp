@@ -2,6 +2,7 @@
 // layouts, the default display, mismatches after a resize, and clicks that land on the right monitor.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { FakeOcr } from '../support/fake-ocr.js';
 import { errorOf, ok, startHarness } from '../support/harness.js';
 
 const LEFT_RIGHT = [
@@ -38,6 +39,37 @@ test('3840x1080 with configured left and right: defaultDisplay, "all", and a cli
     const st = statusOf(ok(await h.call('desktop_status', {})));
     assert.deepEqual([st.displays.origin, st.displays.default], ['config', 'right']);
     assert.equal(st.displays.hint, undefined);
+  } finally {
+    await h.close();
+  }
+});
+
+test('coordinates without frameId refer to the latest screenshot when the call arrived, not when its turn comes', async () => {
+  const ocr = new FakeOcr();
+  ocr.words = [{ text: 'Save', colour: [10, 10, 250] }];
+  const h = await startHarness({ ocr, target: { displays: [{ name: 'left', x: 0, y: 0, width: 160, height: 200 }, { name: 'right', x: 160, y: 0, width: 160, height: 200 }], defaultDisplay: 'left' } });
+  h.mock.paint({ x: 20, y: 100, width: 40, height: 12 }, [10, 10, 250]);
+  h.mock.paint({ x: 180, y: 100, width: 40, height: 12 }, [10, 10, 250]);
+  try {
+    for (const [tool, args, end] of [
+      ['desktop_mouse_click', { x: 15, y: 25 }, [15, 25]],
+      ['desktop_mouse_move', { x: 25, y: 35 }, [25, 35]],
+      ['desktop_mouse_move', { dx: 10, dy: 10 }, [35, 45]],
+      ['desktop_mouse_scroll', { dy: 1, x: 45, y: 55 }, [45, 55]],
+      ['desktop_mouse_drag', { fromX: 5, fromY: 6, toX: 50, toY: 60 }, [50, 60]],
+      ['desktop_click_text', { text: 'save', region: { x: 0, y: 80, width: 80, height: 60 } }, [40, 106]],
+    ] as const) {
+      ok(await h.call('desktop_screenshot', { display: 'left' }));
+      const press = h.call('desktop_key', { key: 'F5', holdMs: 400 });
+      const queued = h.call(tool, args);
+      ok(await h.call('desktop_screenshot', { display: 'right', maxWidth: 80 }));
+      ok(await press);
+      ok(await queued);
+      // A plain move is not awaited by the server; the mock may see it a moment later.
+      await h.mock.waitFor(() => h.mock.pointers().at(-1)!.x === end[0]).catch(() => {});
+      const p = h.mock.pointers().at(-1)!;
+      assert.deepEqual([p.x, p.y], end, `${tool} ${JSON.stringify(args)}`);
+    }
   } finally {
     await h.close();
   }

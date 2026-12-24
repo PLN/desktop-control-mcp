@@ -172,6 +172,11 @@ export interface ToolCall {
   /** null for 'fleet' tools. */
   readonly target: TargetHandle | null;
   readonly fleet: FleetHandle;
+  /**
+   * The session's default frame of this target when the call arrived; null without one. Coordinates
+   * without a frameId refer to it, whatever the session looks at while the call waits its turn (§6.1).
+   */
+  readonly defaultFrameId: string | null;
   /** Aborts at the tool deadline or when the client cancels. */
   readonly signal: AbortSignal;
   readonly log: Logger;

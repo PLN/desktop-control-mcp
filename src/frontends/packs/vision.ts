@@ -9,7 +9,7 @@ import { convergenceError } from './core.js';
 import { f, type Infer } from '../../core/schema.js';
 import { DEFAULT_WAIT_MS, MAX_WAIT_MS, waitFor, type WaitCondition } from '../../core/wait.js';
 import {
-  afterInput, display, need, observe, OBSERVE_HINT, observeAfter, regionShape, shotRequest, target, viewFrameId,
+  afterInput, display, need, observe, OBSERVE_HINT, observeAfter, regionShape, target, viewFrameId, viewOf,
 } from './common.js';
 
 /** How much recognised text TEXT_NOT_FOUND carries (§6.4). */
@@ -46,7 +46,7 @@ async function recognise(
 ): Promise<{ image: RawImage; record: FrameRecord; result: OcrResult; words: OcrWord[] }> {
   const ocr = call.fleet.ocr;
   const l = chooseLangs(t, call.fleet, asked);
-  const { image, record } = await t.frames.pixels(call.session, shotRequest(view), call.signal, { maxPixels: ocr.maxPixels });
+  const { image, record } = await t.frames.pixels(call.session, viewOf(view, call), call.signal, { maxPixels: ocr.maxPixels });
   const result = await ocr.recognize(image, l ? { langs: l } : {}, call.signal);
   return { image, record, result, words: usableWords(result, t.options.ocr.minConf) };
 }
@@ -117,7 +117,7 @@ const desktopClickText: ToolDefinition<Infer<typeof clickTextArgs>> = {
   preflight(args, call) {
     const t = need(call.target);
     chooseLangs(t, call.fleet, args.langs);
-    t.frames.preflight(call.session, shotRequest(args), { maxPixels: call.fleet.ocr.maxPixels });
+    t.frames.preflight(call.session, viewOf(args, call), { maxPixels: call.fleet.ocr.maxPixels });
   },
   async run(args, call) {
     const t = need(call.target);
@@ -224,7 +224,7 @@ const desktopWaitFor: ToolDefinition<WaitArgs> = {
     const out = await waitFor({
       target: t.name, session: call.session, frames: t.frames, ocr: call.fleet.ocr, clock: systemClock, fidelity: t.options.fidelity(),
     }, {
-      condition: c, timeoutMs, view: shotRequest(args),
+      condition: c, timeoutMs, view: viewOf(args, call),
       ...(l ? { langs: l } : {}),
       ...(t.options.ocr.minConf !== undefined ? { minConf: t.options.ocr.minConf } : {}),
     }, call.signal);

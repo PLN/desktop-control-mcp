@@ -9,7 +9,7 @@ import { err, isControlError, override, toControlError } from '../../core/errors
 import { isBlankRect } from '../../core/frames/pipeline.js';
 import { f, type Infer } from '../../core/schema.js';
 import {
-  afterInput, COORDS, display, frameId, need, observe, OBSERVE_HINT, observeAfter, regionShape, shotJson, shotLine, shotRequest, target, viewFrameId,
+  afterInput, COORDS, display, frameId, frameOf, need, observe, OBSERVE_HINT, observeAfter, regionShape, shotJson, shotLine, shotRequest, target, viewFrameId, viewOf,
 } from './common.js';
 
 const coord = (d: string) => f.optional(f.int({ min: 0, max: 65535, description: d }));
@@ -223,9 +223,9 @@ async function screenshotWithWake(t: TargetHandle, args: ScreenshotArgs, req: Re
   }
 }
 
-function shotRequestFull(args: ScreenshotArgs) {
+function shotRequestFull(args: ScreenshotArgs, call: ToolCall) {
   return {
-    ...shotRequest({ display: args.display, region: args.region, frameId: args.frameId }),
+    ...viewOf(args, call),
     ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
     ...(args.maxHeight !== undefined ? { maxHeight: args.maxHeight } : {}),
     ...(args.format !== undefined ? { format: args.format } : {}),
@@ -245,7 +245,7 @@ const desktopScreenshot: ToolDefinition<ScreenshotArgs> = {
   allowHeldByOthers: true,
   async run(args, call) {
     const t = need(call.target);
-    const req = shotRequestFull(args);
+    const req = shotRequestFull(args, call);
     if (args.wake) return screenshotWithWake(t, args, req, call);
     const shot = await t.frames.shot(call.session, req, call.signal);
     return screenshotResult(t.name, shot);
@@ -331,7 +331,7 @@ const desktopMouseMove: ToolDefinition<Infer<typeof moveArgs>> = {
       throw err('INVALID_ARGUMENT', 'give either x and y, or dx and dy', { cause: 'missing_field', input: 'not_sent' });
     }
     if (to) {
-      const { source, record } = t.frames.toSource(call.session, to, args.frameId);
+      const { source, record } = t.frames.toSource(call.session, to, frameOf(args, call));
       let o: MoveOutcome;
       try {
         o = await t.pointer.moveTo({ to: source, purpose: 'user' }, call.signal);
@@ -353,7 +353,7 @@ const desktopMouseMove: ToolDefinition<Infer<typeof moveArgs>> = {
         o = await t.pointer.nudge({ by: { dx: by!.x, dy: by!.y }, unit: 'counts', strictRelative: true, purpose: 'user' }, call.signal);
       } else {
         // dx and dy are pixels of the default frame's image: "move 50 right" means the same everywhere.
-        const origin = t.frames.toSource(call.session, { x: 0, y: 0 }, args.frameId).record;
+        const origin = t.frames.toSource(call.session, { x: 0, y: 0 }, frameOf(args, call)).record;
         record = origin;
         const sx = origin.source.width / origin.image.width;
         const sy = origin.source.height / origin.image.height;
@@ -397,7 +397,7 @@ const desktopMouseClick: ToolDefinition<Infer<typeof clickArgs>> = {
     let o: MoveOutcome | null = null;
     let record: FrameRecord | null = null;
     if (at) {
-      const m = t.frames.toSource(call.session, at, args.frameId);
+      const m = t.frames.toSource(call.session, at, frameOf(args, call));
       record = m.record;
       // A press follows (click, down): a translated move is verified and must be within tolerance (D14).
       const press = action !== 'up';
@@ -446,7 +446,7 @@ const desktopMouseScroll: ToolDefinition<Infer<typeof scrollArgs>> = {
     t.pointer.checkScroll({ dx, dy: args.dy });
     let moved = false;
     if (at) {
-      const m = t.frames.toSource(call.session, at, args.frameId);
+      const m = t.frames.toSource(call.session, at, frameOf(args, call));
       try {
         await t.pointer.moveTo({ to: m.source, purpose: 'user' }, call.signal);
       } catch (e) {
@@ -475,8 +475,8 @@ const desktopMouseDrag: ToolDefinition<Infer<typeof dragArgs>> = {
   sendsInput: () => true,
   async run(args, call) {
     const t = need(call.target);
-    const a = t.frames.toSource(call.session, { x: args.fromX, y: args.fromY }, args.frameId);
-    const b = t.frames.toSource(call.session, { x: args.toX, y: args.toY }, args.frameId);
+    const a = t.frames.toSource(call.session, { x: args.fromX, y: args.fromY }, frameOf(args, call));
+    const b = t.frames.toSource(call.session, { x: args.toX, y: args.toY }, frameOf(args, call));
     let o: MoveOutcome;
     try {
       o = await t.pointer.drag(a.source, b.source, (args.button ?? 'left') as PointerButton, call.signal);

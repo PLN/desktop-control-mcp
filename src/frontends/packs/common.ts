@@ -4,6 +4,7 @@ import type { FrameRecord, Shot, ShotRequest } from '../../api/services.js';
 import { sleep } from '../../core/clock.js';
 import { formatError, isControlError, override, toControlError } from '../../core/errors.js';
 import { FRAME_ID_PATTERN } from '../../core/frames/frame-store.js';
+import { noDefaultFrame } from '../../core/frames/pipeline.js';
 import { TARGET_NAME } from '../../core/registry.js';
 import { f, type Infer } from '../../core/schema.js';
 
@@ -36,6 +37,18 @@ export const OBSERVE_HINT = 'observe: true returns a screenshot taken after the 
 export function need<T>(t: T | null): T {
   if (t === null) throw new Error('target tool called without a target');
   return t;
+}
+
+/** The frame a call's coordinates refer to: its frameId, else the default frame when it arrived (§6.1). */
+export function frameOf(args: { frameId?: string | undefined }, call: ToolCall): string {
+  const id = args.frameId ?? call.defaultFrameId;
+  if (id === null) throw noDefaultFrame(need(call.target).name);
+  return id;
+}
+
+/** The view a call asks for, with a region tied to its frame the same way. */
+export function viewOf(a: { display?: string | undefined; region?: ShotRequest['region'] | undefined; frameId?: string | undefined }, call: ToolCall): ShotRequest {
+  return shotRequest(a.region !== undefined ? { ...a, frameId: frameOf(a, call) } : a);
 }
 
 export function shotLine(name: string, rec: FrameRecord): string {
@@ -78,7 +91,7 @@ export async function observeAfter(spec: ObserveSpec | undefined, t: TargetHandl
     const settle = o.delayMs ?? Math.max(MIN_SETTLE_MS, t.options.settleMs());
     const drain = Math.min(Math.max(0, opts.drainMs ?? 0), MAX_DRAIN_SETTLE_MS);
     await sleep(drain + settle, call.signal);
-    const req = shotRequest({ display: o.display, region: o.region });
+    const req = viewOf({ display: o.display, region: o.region }, call);
     const shot = await t.frames.shot(call.session, req, call.signal);
     return {
       text: `${result.text}\n${shotLine(t.name, shot.record)}${shot.picture.state === 'blank' ? '\nThe picture is black: the display may be off, asleep, locked out or blanked.' : ''}`,

@@ -689,6 +689,11 @@ export interface ToolCall {
   /** null for 'fleet' tools. */
   readonly target: TargetHandle | null;
   readonly fleet: FleetHandle;
+  /**
+   * The session's default frame of this target when the call arrived; null without one. Coordinates
+   * without a frameId refer to it, whatever the session looks at while the call waits its turn (§6.1).
+   */
+  readonly defaultFrameId: string | null;
   /** Aborts at the tool deadline or when the client cancels. */
   readonly signal: AbortSignal;
   readonly log: Logger;
@@ -1513,7 +1518,9 @@ Rules:
   returns the `frameId`.
 - Every tool that takes `x` and `y` takes an optional `frameId`. Without it, the coordinates refer to
   the session's *default frame* for that target: the frame of the view (a display or `all`, not a
-  region and not an OCR frame) that **this session requested most recently**. With no such frame yet,
+  region and not an OCR frame) that **this session requested most recently** when the call arrived. The
+  frame is fixed then and checked again when the call runs, so a screenshot taken while the call waits
+  in the queue does not move its coordinates to another picture. With no such frame yet,
   the call fails with `FRAME_UNKNOWN` and `next: desktop_screenshot`; it does not fall back to source
   pixels.
 - No tool returns or accepts source or device coordinates. There is no "get resolution for mouse

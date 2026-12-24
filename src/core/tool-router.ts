@@ -116,10 +116,12 @@ export class ToolRouterImpl implements ToolRouter {
         checkGates(runtime.name, runtime.entry.arm, session, tool.gates, tool.argGates?.(parsed) ?? [], parsed);
         runtime.gate.touch(session.id);
       }
+      // Read before anything is awaited: the picture the caller took its coordinates from (§6.1).
+      const defaultFrameId = runtime?.frames.defaultFrame(session)?.id ?? null;
       const timeoutMs = tool.timeoutMs?.(parsed, runtime) ?? this.o.defaultTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
       // The call ends at its deadline, when the client cancels, when its session closes, or at shutdown.
       const callSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs), this.shutdownCtl.signal, ...(session.signal ? [session.signal] : [])]);
-      tool.preflight?.(parsed, { session, target: runtime, fleet: this.fleetHandle, signal: callSignal, log: this.o.log });
+      tool.preflight?.(parsed, { session, target: runtime, fleet: this.fleetHandle, defaultFrameId, signal: callSignal, log: this.o.log });
       let result: ToolResult;
       if (runtime && sendsInput) {
         // §4.2: TargetLock first, connectivity next (outside the gate), then the queue.
@@ -134,7 +136,7 @@ export class ToolRouterImpl implements ToolRouter {
           release = await runtime.acquire(callSignal, { enforcePointerMode: tool.name !== 'desktop_pointer_mode' });
           // Input is bound to the connection it was admitted on: a lost connection cancels it.
           const opSignal = AbortSignal.any([callSignal, runtime.live()]);
-          const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, signal: opSignal, log: this.o.log };
+          const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, defaultFrameId, signal: opSignal, log: this.o.log };
           result = await runtime.gate.run(session, tool.name, () => { entered = true; return tool.run(parsed, call); }, opSignal, { allowHeldByOthers: tool.allowHeldByOthers ?? false });
         } finally {
           release?.();
@@ -143,7 +145,7 @@ export class ToolRouterImpl implements ToolRouter {
         const facet = runtime.backend.facets.signal;
         result = withInputWarning(result, await (async () => (await facet?.inputWarning?.()) ?? null)().catch(() => null));
       } else {
-        const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, signal: callSignal, log: this.o.log };
+        const call: ToolCall = { session, target: runtime, fleet: this.fleetHandle, defaultFrameId, signal: callSignal, log: this.o.log };
         result = await tool.run(parsed, call);
       }
       this.logCall(session, tool.name, runtime?.name, started, 'ok');
