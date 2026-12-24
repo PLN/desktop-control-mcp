@@ -144,7 +144,6 @@ function build(opts: CoreOptions, logging: Logging): Core {
   }
   const router = new ToolRouterImpl({
     registry, runtimes, packs, log, redactor, clock: systemClock, defaultTimeoutMs: toolTimeout,
-    logInputText: env.DCM_LOG_INPUT_TEXT === '1',
     ...(opts.ocr ? { ocr: opts.ocr } : {}),
   });
   return {

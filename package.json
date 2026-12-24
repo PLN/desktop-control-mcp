@@ -1,9 +1,24 @@
 {
   "name": "desktop-control-mcp",
   "version": "0.1.0",
-  "description": "One MCP server to see and operate remote desktops through VNC, Proxmox consoles, PiKVM and more.",
+  "description": "One MCP server to see and operate remote desktops through VNC, Proxmox VE consoles and PiKVM.",
   "type": "module",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PLN/desktop-control-mcp.git"
+  },
+  "homepage": "https://github.com/PLN/desktop-control-mcp#readme",
+  "bugs": "https://github.com/PLN/desktop-control-mcp/issues",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "remote-desktop",
+    "vnc",
+    "proxmox",
+    "pikvm",
+    "computer-use"
+  ],
   "private": true,
   "engines": {
     "node": ">=22.9.0"

@@ -1,0 +1,32 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the error the tool returned, if there was one.
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend
+      options: [vnc, proxmox, pikvm, not related to a backend]
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: This project, Node.js and the remote server
+      placeholder: 0.1.0, Node 24.4, TightVNC 2.8.85
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: With DCM_LOG_LEVEL=debug. Secrets are left out, but host names are not, so look through it first.
+      render: text

@@ -28,7 +28,6 @@ export interface RouterOptions {
   /** The process OCR engine; without one, OCR tools are not listed (§6.4). */
   ocr?: OcrService;
   defaultTimeoutMs?: number;
-  logInputText?: boolean;
 }
 
 export class ToolRouterImpl implements ToolRouter {

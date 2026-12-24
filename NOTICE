@@ -5,8 +5,10 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 It was written from its design document and from primary protocol specifications:
 RFC 6143 (The Remote Framebuffer Protocol), the community RFB protocol specification
-(rfbproto), and the Model Context Protocol specification and SDK documentation. It contains
-no code from other remote-desktop or MCP server implementations.
+(rfbproto), the Proxmox VE and PiKVM (kvmd) API documentation, and the Model Context Protocol
+specification and SDK documentation. The design also drew on the observed behaviour of an earlier
+PiKVM MCP server (https://github.com/PLN/pikvm_mcp_server, GPL-3.0). This project contains no code
+from it or from other remote-desktop or MCP server implementations.
 
 Reference data
 --------------
