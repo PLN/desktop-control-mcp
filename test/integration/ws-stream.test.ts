@@ -48,7 +48,8 @@ test('write: resolves only once the bytes left undici\'s queue; a cancelled wait
   const srv = await wsServer();
   try {
     const stream = await WebSocketStream.connect(srv.url, { outerTls: 'none', describe: 'ws test', timeoutMs: 5000 });
-    await srv.socket;
+    // The server reads: Linux takes no 8 MB into the socket buffers of a peer that does not.
+    (await srv.socket).resume();
     const ws = (stream as unknown as { ws: { bufferedAmount: number } }).ws;
     const big = new Uint8Array(8 * 1024 * 1024);
     const p = stream.write(big);

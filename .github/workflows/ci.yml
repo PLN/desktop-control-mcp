@@ -58,7 +58,7 @@ jobs:
               .composite([{ input: { create: { width: 120, height: 20, channels: 3, background: '#000000' } }, left: 40, top: 20 }]).png().toBuffer();
             const r = spawnSync('tesseract', ['stdin', 'stdout', '-l', 'eng', '--psm', '6', 'tsv'], { input: page, encoding: 'utf8' });
             if (r.status !== 0) throw new Error('tesseract: ' + (r.error ?? r.stderr));
-            const lines = r.stdout.trim().split('\n');
+            const lines = r.stdout.trimStart().split(/\r?\n/);   // the page row ends in an empty column
             const header = lines[0].split('\t');
             if (header.length !== 12 || header[0] !== 'level' || header[11] !== 'text') throw new Error('tesseract TSV header: ' + lines[0]);
             if (!lines.slice(1).some((l) => l.split('\t').length === 12 && l.startsWith('1\t'))) throw new Error('tesseract TSV: no page row\n' + r.stdout);
