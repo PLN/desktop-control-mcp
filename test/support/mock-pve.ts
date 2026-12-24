@@ -34,6 +34,8 @@ export interface MockPveOptions {
   generatePassword?: boolean;
   /** Security types the console offers with a one-time password: VncAuth and VeNCrypt, or VncAuth only. */
   withPassword?: 'vnc-vencrypt' | 'vnc' | 'vencrypt';
+  /** Every request is redirected to this origin. */
+  redirectTo?: string;
 }
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -120,6 +122,7 @@ export class MockPve {
     const call = { method, path, body, at: Date.now() };
     this.calls.push(call);
     this.onCall?.(call);
+    if (this.opts.redirectTo) { res.writeHead(307, { location: this.opts.redirectTo + req.url }).end(); return; }
     const send = (status: number, data: unknown, message?: string, extra: Record<string, unknown> = {}) => {
       if (message) res.statusMessage = message;
       res.writeHead(status, { 'content-type': 'application/json' });

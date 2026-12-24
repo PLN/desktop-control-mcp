@@ -76,6 +76,11 @@ const MAX_CUT_TEXT = 256 * 1024;
 const MAX_CUT_TEXT_DISCARD = 16 * 1024 * 1024;
 /** Grace window before re-requesting the first frame after a metadata-only update (e.g. TightVNC's initial -223). */
 const META_REREQUEST_MS = 50;
+/** Bounds on one FramebufferUpdate; real servers stay far below them. */
+const MAX_SCREENS_PER_UPDATE = 16;
+const MIN_SCREEN_PIXELS = 1024 * 1024;
+const MAX_RESIZES_PER_UPDATE = 8;
+const MAX_CURSOR_SIDE = 1024;
 const MAX_EPOCH_META_RETRIES = 16;
 
 interface UpdateListener {
@@ -598,6 +603,8 @@ export class RfbConnection {
     let pixels = false;
     let resized = false;
     const pixelRects: FbRect[] = [];
+    let painted = 0;
+    let resizes = 0;
     for (let i = 0; i < count; i++) {
       const x = await this.reader.u16();
       const y = await this.reader.u16();
@@ -606,6 +613,13 @@ export class RfbConnection {
       const enc = await this.reader.s32();
       const r = { x, y, width, height };
       let pixel = true;
+      // A few bytes can ask for a whole screen of copying or a new framebuffer: bound both per update.
+      if (enc === Encoding.Raw || enc === Encoding.CopyRect || enc === Encoding.ZRLE) {
+        painted += width * height;
+        if (painted > MAX_SCREENS_PER_UPDATE * Math.max(this.fb.width * this.fb.height, MIN_SCREEN_PIXELS)) {
+          throw new RfbError('PROTOCOL_ERROR', 'bad_frame', `one update paints the screen more than ${MAX_SCREENS_PER_UPDATE} times over`);
+        }
+      }
       switch (enc) {
         case Encoding.Raw: await decodeRaw(this.reader, this.fb, r); this.lastPixelEncoding = 'Raw'; break;
         case Encoding.CopyRect: await decodeCopyRect(this.reader, this.fb, r); break;
@@ -613,6 +627,7 @@ export class RfbConnection {
         case Encoding.DesktopSize:
           pixel = false;
           if (width !== this.fb.width || height !== this.fb.height) {
+            if (++resizes > MAX_RESIZES_PER_UPDATE) throw tooManyResizes();
             this.resize(width, height);
             resized = true;
             if (this.screens_ !== null) this.setScreens(null);
@@ -623,6 +638,7 @@ export class RfbConnection {
           pixel = false;
           const screens = await readExtendedDesktopSize(this.reader);
           if (this.extendedDesktopSize(y, width, height, screens)) {
+            if (++resizes > MAX_RESIZES_PER_UPDATE) throw tooManyResizes();
             resized = true;
             pixels = false;
           }
@@ -662,6 +678,9 @@ export class RfbConnection {
         case Encoding.Cursor:
           // Never requested (D5). A server that sends it anyway: skip the shape and its mask.
           pixel = false;
+          if (width > MAX_CURSOR_SIDE || height > MAX_CURSOR_SIDE) {
+            throw new RfbError('PROTOCOL_ERROR', 'bad_frame', `the VNC server sent a cursor of ${width}x${height} pixels`);
+          }
           await this.reader.bytes(width * height * 4 + Math.ceil(width / 8) * height);
           break;
         default:
@@ -838,4 +857,8 @@ function checkSize(w: number, h: number, max: number): void {
 
 function tooLarge(w: number, h: number, max: number): RfbError {
   return new RfbError('IMAGE_TOO_LARGE', undefined, `the remote framebuffer is ${w}x${h}, above the limit of ${max} pixels`, { width: w, height: h, maxPixels: max });
+}
+
+function tooManyResizes(): RfbError {
+  return new RfbError('PROTOCOL_ERROR', 'bad_frame', `one update resizes the screen more than ${MAX_RESIZES_PER_UPDATE} times`);
 }

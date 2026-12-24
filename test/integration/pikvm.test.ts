@@ -90,6 +90,19 @@ test('tls: a matching pin and insecure connect; another pin and verify of a self
   }
 });
 
+test('a redirect is refused and never followed: the password goes nowhere else', async () => {
+  const elsewhere = await MockKvmd.start({ password: PASSWORD, plain: true });
+  const h = await startKvm({ kvmd: { redirectTo: elsewhere.url } });
+  try {
+    const e = errorOf(await h.call('desktop_key', { key: 'a' }));
+    assert.equal(e.code, 'BACKEND_FAILED');
+    assert.match(JSON.stringify(e), /redirects .* are not followed/);
+    assert.match(ok(await h.call('desktop_status')).text, /redirects .* are not followed/);
+    assert.ok(h.kvm.calls.length > 0);
+    assert.deepEqual(elsewhere.calls, []);
+  } finally { await h.close(); await elsewhere.close(); }
+});
+
 test('tls plain: accepted for an http:// URL with a warning, refused for https://; an https mode on http:// is refused', async () => {
   const h = await startKvm({ kvmd: { plain: true } });
   try {

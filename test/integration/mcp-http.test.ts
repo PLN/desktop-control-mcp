@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -83,6 +84,11 @@ test('HTTP: healthz, 401, 403, 404, 405, 413, and the bearer never in a log', as
     assert.equal(big.status, 413);
     const notInit = await post(r.url, auth, JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }));
     assert.equal(notInit.status, 400);
+    // fetch cannot send this request target; Node's parser accepts it.
+    const odd = await new Promise<number | undefined>((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port: r.http.port, path: '//:80/mcp' }, (res) => { res.resume(); resolve(res.statusCode); }).on('error', reject);
+    });
+    assert.equal(odd, 400);
     assert.equal(r.http.sessions(), 0);
     assert.ok(!r.logs.join('\n').includes(BEARER));
   } finally {

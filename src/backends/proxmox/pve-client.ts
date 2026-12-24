@@ -3,6 +3,7 @@ import { fetch, type Dispatcher } from 'undici';
 import type { Clock, Logger } from '../../api/common.js';
 import type { MediaImage, PowerAction, PowerReading, PowerState } from '../../api/facets.js';
 import { abortedError, err, isControlError, type ControlError } from '../../core/errors.js';
+import { MAX_JSON_BYTES, readBody, redirectOf } from '../../core/http-body.js';
 import { tlsError } from '../../core/tls.js';
 import type { ProxmoxConfig } from './config.js';
 
@@ -299,6 +300,7 @@ export class PveClient {
     try {
       res = await fetch(url, {
         method,
+        redirect: 'manual',
         dispatcher: this.dispatcher,
         signal: sig,
         headers: {
@@ -308,9 +310,15 @@ export class PveClient {
         },
         ...(body ? { body: new URLSearchParams(body).toString() } : {}),
       });
-      text = await res.text();
+      text = (await readBody(res, MAX_JSON_BYTES, this.target, what)).toString('utf8');
     } catch (e) {
       throw this.transportError(e, what, signal, sig, timeoutMs);
+    }
+    const to = redirectOf(res);
+    if (to !== null) {
+      throw err('BACKEND_FAILED', `${this.cfg.apiUrl} redirects ${what} to ${to}; redirects are not followed, so set proxmox.apiUrl to the address of the PVE API itself`, {
+        target: this.target, cause: 'api_error', retryable: false, details: { status: res.status, request: what },
+      });
     }
     let json: { data?: unknown; message?: unknown; errors?: unknown } = {};
     try {

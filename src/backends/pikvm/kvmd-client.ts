@@ -1,6 +1,7 @@
 // The kvmd HTTP calls of the pikvm backend (§8.3). Every kvmd error is mapped here, once.
 import { fetch, type Dispatcher } from 'undici';
 import { abortedError, err, isControlError, override, type ControlError } from '../../core/errors.js';
+import { MAX_IMAGE_BYTES, MAX_JSON_BYTES, readBody, redirectOf } from '../../core/http-body.js';
 import { tlsError } from '../../core/tls.js';
 import type { PikvmConfig } from './config.js';
 
@@ -148,18 +149,19 @@ export class KvmdClient {
     const t0 = Date.now();
     const sig = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     let res: Awaited<ReturnType<typeof fetch>>;
-    let body: ArrayBuffer;
+    let body: Uint8Array<ArrayBuffer>;
     try {
-      res = await fetch(`${this.cfg.url}/api/streamer/snapshot`, { method: 'GET', dispatcher: this.dispatcher, signal: sig, headers: { ...this.headers, accept: 'image/jpeg' } });
-      body = await res.arrayBuffer();
+      res = await fetch(`${this.cfg.url}/api/streamer/snapshot`, { method: 'GET', redirect: 'manual', dispatcher: this.dispatcher, signal: sig, headers: { ...this.headers, accept: 'image/jpeg' } });
+      body = new Uint8Array(await readBody(res, MAX_IMAGE_BYTES, this.target, what));
     } catch (e) {
       throw this.transportError(e, what, signal, sig, timeoutMs, 'read');
     }
+    this.refuseRedirect(res, what, 'read');
     if (res.status === 503) {
       return { unavailable: kvmdMessage(res.statusText, new TextDecoder().decode(body)), ms: Date.now() - t0 };
     }
     if (!res.ok) throw this.apiError(res.status, kvmdMessage(res.statusText, new TextDecoder().decode(body)), what, 'read');
-    return new Uint8Array(body);
+    return body;
   }
 
   private async call(method: 'GET' | 'POST', path: string, signal: AbortSignal, opts: RequestOpts): Promise<unknown> {
@@ -175,6 +177,7 @@ export class KvmdClient {
     try {
       res = await fetch(`${this.cfg.url}${path}`, {
         method,
+        redirect: 'manual',
         dispatcher: this.dispatcher,
         signal: sig,
         headers: {
@@ -184,10 +187,11 @@ export class KvmdClient {
         },
         ...(opts.text !== undefined ? { body: opts.text } : {}),
       });
-      text = await res.text();
+      text = (await readBody(res, MAX_JSON_BYTES, this.target, what)).toString('utf8');
     } catch (e) {
       throw this.transportError(e, what, signal, sig, timeoutMs, purpose);
     }
+    this.refuseRedirect(res, what, purpose);
     let json: { ok?: unknown; result?: unknown } = {};
     try {
       json = text ? JSON.parse(text) as typeof json : {};
@@ -200,6 +204,15 @@ export class KvmdClient {
     }
     if (res.ok && json.ok !== false) return json.result;
     throw this.apiError(res.status, kvmdMessage(res.statusText, text), what, purpose);
+  }
+
+  private refuseRedirect(res: Awaited<ReturnType<typeof fetch>>, what: string, purpose: Purpose): void {
+    const to = redirectOf(res);
+    if (to === null) return;
+    throw err('BACKEND_FAILED', `${this.cfg.url} redirects ${what} to ${to}; redirects are not followed, so set pikvm.url to the address of kvmd itself`, {
+      target: this.target, cause: 'api_error', retryable: false, details: { status: res.status, request: what, endpoint: this.endpoint },
+      ...(purpose === 'input' ? { input: 'not_sent' as const } : {}),
+    });
   }
 
   private transportError(e: unknown, what: string, outer: AbortSignal, sig: AbortSignal, timeoutMs: number, purpose: Purpose): ControlError {

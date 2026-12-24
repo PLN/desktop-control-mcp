@@ -22,6 +22,8 @@ Only the latest version gets fixes.
 - `desktop_status` and `check --probe` are passive: they start no stream, send no input and do not log in to a
   desktop. On VNC they only read the server's greeting. On Proxmox VE and PiKVM they make read-only API
   calls, which carry the API token or password.
+- With tls mode `verify` or `pin`, a connection whose certificate does not match is refused, never retried in a
+  weaker mode. HTTP redirects are not followed, so credentials only go to the configured address.
 - Plain VNC is unencrypted. The password challenge, the screen, keystrokes and the clipboard are
   readable on the network path. Use it on trusted networks or through a tunnel; the server says so
   at startup for every such target.

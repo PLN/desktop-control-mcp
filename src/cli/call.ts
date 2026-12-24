@@ -1,7 +1,7 @@
 // `call <tool> [json]` (§9.1): one tool call as a client of a running mcp-http server. With
 // --session <file> consecutive invocations share one MCP session (a screenshot, then a click on its
 // frameId); without it the session is deleted on exit.
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
@@ -58,9 +58,15 @@ function readSession(file: string, url: string): SessionState | null {
 
 /** Temp file and rename: a crash never leaves half a session file. Readable by the owner only. */
 function writeSession(file: string, s: SessionState): void {
-  const tmp = path.join(path.dirname(path.resolve(file)), `.${path.basename(file)}.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, JSON.stringify(s) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  const tmp = path.join(path.dirname(path.resolve(file)), `.${path.basename(file)}.${randomBytes(8).toString('hex')}.tmp`);
+  // 'wx': never writes through a file or link that is already there.
+  fs.writeFileSync(tmp, JSON.stringify(s) + '\n', { mode: 0o600, flag: 'wx' });
+  try {
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.unlinkSync(tmp);
+    throw e;
+  }
 }
 
 function removeSession(file: string): void {
@@ -84,10 +90,11 @@ class Client {
   private async post(body: unknown): Promise<Response> {
     let res: Response;
     try {
-      res = await this.doFetch(this.o.url, { method: 'POST', headers: this.headers(), body: JSON.stringify(body), ...(this.o.signal ? { signal: this.o.signal } : {}) });
+      res = await this.doFetch(this.o.url, { method: 'POST', redirect: 'manual', headers: this.headers(), body: JSON.stringify(body), ...(this.o.signal ? { signal: this.o.signal } : {}) });
     } catch (e) {
       throw new CallFailure(`cannot reach ${this.o.url}: ${(e as Error).cause instanceof Error ? ((e as Error).cause as Error).message : (e as Error).message}`);
     }
+    if (res.status >= 300 && res.status < 400) throw new CallFailure(`${this.o.url} redirects to ${res.headers.get('location') ?? 'an unnamed address'}; redirects are not followed, so name the server itself`);
     if (res.status === 401) throw new CallFailure(`${this.o.url} refused the bearer token (401)`);
     if (res.status === 404 && this.session) throw new CallFailure('the session has ended on the server', true);
     if (res.status === 503) throw new CallFailure(`the server is busy or shutting down (503); retry after ${res.headers.get('retry-after') ?? 'a while'} s`);
@@ -143,7 +150,7 @@ class Client {
   async delete(): Promise<void> {
     if (!this.session) return;
     try {
-      const res = await this.doFetch(this.o.url, { method: 'DELETE', headers: this.headers() });
+      const res = await this.doFetch(this.o.url, { method: 'DELETE', redirect: 'manual', headers: this.headers() });
       await res.body?.cancel();
     } catch { /* the server reaps it after a day */ }
   }

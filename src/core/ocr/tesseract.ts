@@ -50,9 +50,15 @@ export function parseOcrConfig(env: NodeJS.ProcessEnv): OcrConfig {
   };
 }
 
+/** Without this server's own settings: they may hold the HTTP bearer, and tesseract needs none of them. */
+function childEnv(): NodeJS.ProcessEnv {
+  const own = Object.entries(process.env).filter(([k]) => !k.startsWith('DCM_') && k !== 'CREDENTIALS_DIRECTORY');
+  return { ...Object.fromEntries(own), OMP_THREAD_LIMIT: '1' };
+}
+
 function run(bin: string, args: readonly string[], timeoutMs: number): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFile(bin, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024, env: { ...process.env, OMP_THREAD_LIMIT: '1' } }, (e, stdout, stderr) => {
+    execFile(bin, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024, env: childEnv() }, (e, stdout, stderr) => {
       if (e) reject(e); else resolve({ stdout: String(stdout), stderr: String(stderr) });
     });
   });
@@ -182,7 +188,7 @@ export class HostTesseract implements OcrService {
     return new Promise((resolve, reject) => {
       const child = execFile(this.cfg.bin, args, {
         encoding: 'buffer', maxBuffer: MAX_TSV_BYTES, windowsHide: true, signal: both, killSignal: 'SIGKILL',
-        env: { ...process.env, OMP_THREAD_LIMIT: '1' },
+        env: childEnv(),
       }, (e, stdout, stderr) => {
         this.children.delete(child);
         if (!e) { resolve(stdout.toString('utf8')); return; }

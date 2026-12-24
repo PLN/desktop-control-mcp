@@ -2,6 +2,8 @@
 // server in QEMU mode (§16.2).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fetch } from 'undici';
@@ -98,6 +100,19 @@ test('session flow: locate, status, config, vncproxy, wss with the token, VncAut
   } finally {
     await h.close();
   }
+});
+
+test('a redirect of the API is refused and never followed', async () => {
+  const seen: string[] = [];
+  const elsewhere = http.createServer((req, res) => { seen.push(req.url ?? ''); res.end('{"data":[]}'); });
+  await new Promise<void>((r) => elsewhere.listen(0, '127.0.0.1', r));
+  const h = await startPve({ pve: { redirectTo: `http://127.0.0.1:${(elsewhere.address() as AddressInfo).port}` } });
+  try {
+    const e = errorOf(await h.call('desktop_screenshot'));
+    assert.equal(e.code, 'BACKEND_FAILED');
+    assert.match(JSON.stringify(e), /redirects .* are not followed/);
+    assert.deepEqual(seen, []);
+  } finally { await h.close(); elsewhere.close(); }
 });
 
 test('without generate-password the VeNCrypt Plain path carries user and ticket inside verified TLS', async () => {

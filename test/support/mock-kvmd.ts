@@ -26,6 +26,8 @@ export interface MockKvmdOptions {
   affine?: { ax: number; bx: number; ay: number; by: number };
   /** Wrong credentials are answered with this status. */
   authStatus?: 401 | 403;
+  /** Every request is redirected to this origin. */
+  redirectTo?: string;
 }
 
 export interface HidEvent { kind: 'key' | 'print' | 'move' | 'relative' | 'button' | 'wheel'; at: number; [k: string]: unknown }
@@ -145,6 +147,7 @@ export class MockKvmd {
       res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) });
       res.end(text);
     };
+    if (this.opts.redirectTo) { res.writeHead(307, { location: this.opts.redirectTo + req.url }).end(); return; }
     const error = (status: number, name: string, msg: string) => json(status, { error: name, error_msg: msg });
     if (!this.authOk(req)) { error(this.opts.authStatus ?? 401, 'UnauthorizedError', 'Unauthorized'); return; }
     const p = url.pathname;

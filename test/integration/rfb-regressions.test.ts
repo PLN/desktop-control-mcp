@@ -55,6 +55,34 @@ test('a ZRLE rectangle that decompresses past its bound fails without buffering 
   } finally { c.close(); await m.close(); }
 });
 
+test('one update cannot ask for unbounded memory or work: a huge cursor, a 1x1 ZRLE rectangle of 64 MiB, endless copies or resizes', async () => {
+  const rect = (x: number, y: number, w: number, h: number, enc: number, rest: Buffer = Buffer.alloc(0)) => {
+    const b = Buffer.alloc(12);
+    [x, y, w, h].forEach((v, i) => b.writeUInt16BE(v, i * 2));
+    b.writeInt32BE(enc, 8);
+    return Buffer.concat([b, rest]);
+  };
+  const update = (rects: Buffer[]) => Buffer.concat([Buffer.from([0, 0, rects.length >> 8, rects.length & 255]), ...rects]);
+  const u32 = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
+  const hostile: Record<string, Buffer> = {
+    cursor: update([rect(0, 0, 65535, 65535, -239)]),
+    zrle: update([rect(0, 0, 1, 1, 16, u32(64 * 1024 * 1024))]),
+    copies: update(Array.from({ length: 65535 }, () => rect(0, 0, 1024, 1024, 1, Buffer.from([0, 0, 0, 0])))),
+    resizes: update(Array.from({ length: 65535 }, (_, i) => rect(0, 0, 1000 + (i % 2), 1000, -223))),
+  };
+  for (const [name, bytes] of Object.entries(hostile)) {
+    const m = await MockRfbServer.start({ width: 1024, height: 1024, encoding: 'zrle' });
+    const c = await openConn(m);
+    try {
+      await c.capture({ maxAgeMs: 0 });
+      const closed = new Promise<{ error?: Error }>((r) => c.on('closed', r));
+      m.sendRaw(bytes);
+      const { error } = await Promise.race([closed, sleep(5000).then(() => ({ error: new Error('hung') }))]);
+      assert.deepEqual([(error as CodedError).code, (error as CodedError).cause_], ['PROTOCOL_ERROR', 'bad_frame'], `${name}: ${error?.message}`);
+    } finally { c.close(); await m.close(); }
+  }
+});
+
 /** A stream whose writes report completion late: the answer can arrive before the write settles. */
 function slowWrites(inner: TcpStream, delayMs: number): ByteStream {
   return {

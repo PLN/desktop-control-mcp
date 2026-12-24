@@ -15,6 +15,7 @@ import { KeepAwakeImpl } from './keep-awake.js';
 import { LAYOUTS } from './keys/layouts/index.js';
 import { KeyboardServiceImpl } from './keys/service.js';
 import { PointerAdapterImpl } from './pointer/adapter.js';
+import { scrubValue } from './redact.js';
 import type { RegistryTarget, TargetConfig } from './registry.js';
 import { ClipboardServiceImpl, MediaServiceImpl, PowerServiceImpl } from './services.js';
 import { buildStatus } from './status.js';
@@ -582,6 +583,8 @@ export class TargetRuntimeImpl implements TargetHandle {
       value = { reachable: false, error: toControlError(e, this.deps.redactor).body };
     }
     if (value.error && value.error.target === undefined) value = { ...value, error: { ...value.error, target: this.name } };
+    // check --probe prints this without the router, which scrubs every tool result.
+    value = scrubValue(value, this.deps.redactor);
     this.probeCache = connected ? null : { at: this.deps.clock.now(), value };
     return value;
   }

@@ -8,6 +8,7 @@ import { BufferReader, type StreamReader } from '../reader.js';
 
 const TILE = 64;
 const MAX_COMPRESSED = 64 * 1024 * 1024;
+const COMPRESSED_SLACK = 64 * 1024;
 
 /** The most one rectangle can decompress to: per 64 x 64 tile a sub-encoding byte and at most 4 bytes per pixel. */
 export function maxZrleBytes(width: number, height: number): number {
@@ -46,7 +47,8 @@ export class ZrleDecoder {
   async decode(reader: StreamReader, fb: Framebuffer, r: FbRect, signal?: AbortSignal): Promise<void> {
     fb.check(r);
     const length = await reader.u32(signal);
-    if (length > MAX_COMPRESSED) {
+    // zlib adds a few bytes per 16 KiB block at worst, so a rectangle never needs more than its pixels do.
+    if (length > Math.min(MAX_COMPRESSED, maxZrleBytes(r.width, r.height) + COMPRESSED_SLACK)) {
       throw new RfbError('PROTOCOL_ERROR', 'bad_frame', `ZRLE rectangle claims ${length} compressed bytes`);
     }
     const compressed = await reader.bytes(length, signal);
