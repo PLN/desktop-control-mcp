@@ -70,9 +70,11 @@ Check it before connecting an agent:
 
 ```sh
 export DCM_TARGETS_FILE=/home/me/targets.json
-node dist/main.js check --probe                                      # is it valid, and is each target reachable?
-node dist/main.js call --local desktop_screenshot '{}' --out shot.jpg   # what does it see?
+node dist/main.js check --probe                                    # is it valid, and is each target reachable?
+node dist/main.js call --local desktop_screenshot --out shot.jpg   # what does it see?
 ```
+
+In PowerShell, set the variable with `$env:DCM_TARGETS_FILE = 'C:\path\targets.json'`.
 
 Then add the server to your MCP client. With Claude Code:
 
@@ -163,12 +165,21 @@ desktop-control-mcp pin lab-vm            # fetch a target's certificate and sav
 desktop-control-mcp call --local desktop_screenshot '{"maxWidth":1280}' --out shot.jpg
 
 # Against a running HTTP server (DCM_URL, DCM_HTTP_BEARER_FILE), one session across several commands:
-desktop-control-mcp call desktop_screenshot '{}' --session s.json --out shot.jpg
+desktop-control-mcp call desktop_screenshot --session s.json --out shot.jpg
 desktop-control-mcp call desktop_mouse_click '{"x":640,"y":360}' --session s.json
 ```
 
-`desktop-control-mcp` stands for `node dist/main.js`, or for `docker compose exec desktop-control-mcp
-dcm-entrypoint` with the Docker image.
+`desktop-control-mcp` stands for `node dist/main.js`. The JSON arguments are quoted for Linux, macOS and
+PowerShell 7; `cmd.exe` and Windows PowerShell 5.1 need `"{\"maxWidth\":1280}"`.
+
+With Docker, run a command in the container:
+
+```sh
+docker compose -f docker/compose.yaml exec desktop-control-mcp dcm-entrypoint check --probe
+```
+
+The container can write only to `/tmp` and `/data`, so put `--out` and `--session` files there. For `call`
+without `--local`, add `--url http://127.0.0.1:8770/mcp`.
 
 ## Limitations
 

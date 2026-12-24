@@ -44,13 +44,13 @@ two targets that point at the same machine.
 
 ## Arming
 
-Looking is always allowed. Changing something needs a gate, and all four are off by default:
+Looking at the screen is always allowed. Everything below needs a gate, and all four are off by default:
 
 | Setting | Gate | Allows |
 |---|---|---|
 | `armInput` | `input` | Keyboard and pointer, waking the display, keep-awake, pointer calibration |
 | `armClipboard` | `clipboard` | Reading and writing the remote clipboard |
-| `armMedia` | `media` | Mounting and ejecting images |
+| `armMedia` | `media` | Listing, mounting and ejecting images |
 | `armPower` | `power` | Power actions |
 
 A session also has a ceiling, which depends on how the client connects. An action needs both the target's
@@ -82,7 +82,7 @@ Every backend block needs `tls`, so that an unprotected connection is always a c
 
 | `mode` | Meaning | For |
 |---|---|---|
-| `verify` | Normal certificate check against the system's trusted authorities | `proxmox`, `pikvm` |
+| `verify` | Normal certificate check against the authorities that Node.js and the system trust | `proxmox`, `pikvm` |
 | `pin` | Accept only the certificate in `certFile`. The usual choice for self-signed certificates | `proxmox`, `pikvm` |
 | `insecure` | Encrypted, but the certificate is not checked. Logged at startup | `proxmox`, `pikvm` |
 | `plain` | No encryption. Logged at startup | `vnc`, and `pikvm` with an `http://` address |
@@ -226,9 +226,9 @@ All of these except `backend`, `displays`, `defaultDisplay` and `adjacentMonitor
 | `displays`, `defaultDisplay` | none | See [Several monitors](#several-monitors) |
 | `adjacentMonitors` | none | Monitors that are not captured, for finding a lost pointer: `[{ "side": "left", "width": 2560, "height": 1440 }]` |
 | `screenshot` | 1280 × 800, `jpeg`, quality 70 | `maxWidth`, `maxHeight`, `format` (`jpeg`, `png`, `webp`) and `quality` |
-| `ocr` | from the environment | `langs`, such as `["eng", "deu"]`, and `minConf` (0 to 100) |
-| `pointer.mode` | `auto` | `absolute` or `relative` to force one |
-| `pointer.allowModeSwitch` | `false` | Whether the server may switch the pointer mode by itself |
+| `ocr` | `DCM_OCR_LANGS` | `langs`, such as `["eng", "deu"]`, and `minConf`: ignore words below this confidence (0 to 100) |
+| `pointer.mode` | `auto` | Preferred mode, `absolute` or `relative`. Only for a PiKVM that offers both, and only with `pointer.allowModeSwitch` |
+| `pointer.allowModeSwitch` | `false` | Let the server switch to `pointer.mode` when it sends input |
 | `pointer.verify` | `auto` | When to check the cursor position before a click: `auto`, `always` or `never` |
 | `pointer.tolerancePx` | `4` | How uncertain the pointer position may be for a click |
 | `pointer.settleMs` | by backend | How long to wait after a movement |
@@ -238,7 +238,6 @@ All of these except `backend`, `displays`, `defaultDisplay` and `adjacentMonitor
 | `connectTimeoutMs` | `10000` | Time limit for connecting |
 | `inputQueueWaitMs` | `15000` | How long an action waits for its turn while another one runs |
 | `heldInputMaxMs` | `60000` | Release held keys and buttons after this long without a call from their session |
-| `liveTest` | `false` | Marks a target that live tests may use |
 
 ## Environment variables
 

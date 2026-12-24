@@ -5,6 +5,10 @@
 #   /etc/desktop-control-mcp/credentials/    one file per secret, readable by root only; each is
 #                                            passed in with LoadCredential= and named in the registry
 #                                            as "...Credential": "<name>"
+#   To run check or pin by hand, run them as root with
+#   DCM_TARGETS_FILE=/etc/desktop-control-mcp/targets.json and
+#   CREDENTIALS_DIRECTORY=/etc/desktop-control-mcp/credentials. Keep pinned certificates (certFile) in
+#   /etc/desktop-control-mcp and readable for everyone: they are not secret.
 [Unit]
 Description=Desktop Control MCP server
 After=network-online.target

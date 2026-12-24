@@ -5,7 +5,8 @@ This is the document the project was built from. Comments in the code cite its s
 intentions as well as results:
 
 - Phases 0 to 3 are implemented: the `vnc`, `proxmox` and `pikvm` backends, both transports and all tool
-  packs. Phase 4 (`rdp`, `moonlight` and the worker protocol) is not.
+  packs. Phase 4 (`rdp`, `moonlight` and the worker protocol) is not. Neither are the live test suite of
+  §16.4 and the check in CI that regenerates the key tables (§14).
 - What the live tests confirmed, refuted or changed is in [spikes.md](spikes.md).
 - Where this document and the code differ, the code and the [README](../README.md) are right.
 
