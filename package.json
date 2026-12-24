@@ -21,7 +21,7 @@
   ],
   "private": true,
   "engines": {
-    "node": ">=22.9.0"
+    "node": ">=22.19.0"
   },
   "bin": {
     "desktop-control-mcp": "dist/main.js"

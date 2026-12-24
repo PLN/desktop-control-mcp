@@ -3125,7 +3125,7 @@ framework, no bundler, no `.env` loader, no schema validator, no logging library
 
 Rules:
 
-- **Node `>=22.9.0`** in `engines`; the image runs the current Node 24 LTS.
+- **Node `>=22.9.0`** in `engines` (now `>=22.19.0`, which undici 8.14 needs); the image runs the current Node 24 LTS.
 - **Install scripts.** `package.json` carries an `allowScripts` map that names, with exact versions,
   every package in the lockfile that has an install script, each set to `true` or `false`.
   `scripts/check-allow-scripts.mjs` fails CI when the lockfile contains a package with an install script

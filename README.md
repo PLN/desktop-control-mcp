@@ -35,7 +35,7 @@ VNC has no encryption here: use it only on a network you trust or through a tunn
 
 ## Quick start
 
-You need [Node.js](https://nodejs.org) 22.9 or later. For the tools that read text on the screen, also
+You need [Node.js](https://nodejs.org) 22.19 or later. For the tools that read text on the screen, also
 install `tesseract` with its language data (Debian and Ubuntu: `apt install tesseract-ocr`). Without it
 those tools are not listed.
 
