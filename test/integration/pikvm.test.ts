@@ -689,6 +689,24 @@ test('a session that closes while its key-down is on the way: the release follow
   }
 });
 
+test('shutdown releases a held key although a release that hangs is being retried', async () => {
+  const h = await startKvm();
+  try {
+    ok(await h.call('desktop_key', { key: 'ControlLeft', action: 'down' }));
+    h.kvm.inputFault = (p, q) => (p.endsWith('send_key') && q.key === 'KeyC' && q.state === 'false' ? 'before' : null);
+    errorOf(await h.call('desktop_key', { key: 'c' }));
+    let hanging = false;
+    h.kvm.inputFault = (_p, q) => { h.kvm.inputDelayMs = q.key === 'KeyC' ? 20_000 : 0; hanging ||= q.key === 'KeyC'; return null; };
+    for (let i = 0; i < 100 && !hanging; i++) await sleep(30);
+    const t0 = Date.now();
+    await h.core.shutdown();
+    assert.ok(!h.kvm.keysDown.has('ControlLeft'), 'released');
+    assert.ok(Date.now() - t0 < 7000, `shutdown took ${Date.now() - t0} ms`);
+  } finally {
+    await h.close();
+  }
+});
+
 test('a repeated key-down that fails leaves the key held as it was', async () => {
   const h = await startKvm();
   try {

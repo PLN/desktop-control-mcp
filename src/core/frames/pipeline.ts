@@ -70,6 +70,12 @@ export class FramePipelineImpl implements FramePipeline {
   }
 
   private publish(record: FrameRecord, session: Session): void {
+    this.checkCurrent(record, session);
+    this.store.add(record);
+  }
+
+  /** The screen the record addresses is still there: also for a record that is not stored yet. */
+  private checkCurrent(record: FrameRecord, session: Session): void {
     const t = this.host.target;
     // A session that closed while its screenshot was being encoded gets no frame store back.
     if (session.signal?.aborted) {
@@ -80,7 +86,6 @@ export class FramePipelineImpl implements FramePipeline {
     }
     if (record.epoch !== this.host.epoch()) throw stale(t, 'resized', 'the screen was resized while the screenshot was being prepared');
     if (record.layoutRev !== this.host.layoutRev()) throw stale(t, 'layout_changed', 'the display layout changed while the screenshot was being prepared');
-    this.store.add(record);
   }
 
   remember(record: FrameRecord, session: Session): void {
@@ -177,7 +182,7 @@ export class FramePipelineImpl implements FramePipeline {
         display: name, source, image: size,
         kind: located.regionSrc ? 'region' : 'view', requestSeq, createdAt: this.host.clock.now(),
       };
-      if (req.register !== false) this.publish(record, session);
+      if (req.register === false) this.checkCurrent(record, session); else this.publish(record, session);
       // Blankness is judged over the display, not a zoomed region of it (§6.5): a black corner of a
       // lit screen is not a sleeping display.
       const pictureRect = located.regionSrc ? (this.displayRect(name, frame) ?? source) : source;

@@ -62,13 +62,14 @@ export function convergenceError(e: unknown, t: TargetHandle, rec: FrameRecord |
 
 /**
  * Right before a press, the frame the coordinates came from must still address the screen: a resize,
- * reconnect or layout change during the move refuses the press (FRAME_STALE). The pointer moved already.
+ * reconnect or layout change during the move refuses the press (FRAME_STALE), and so does a frame that is
+ * no longer remembered (FRAME_UNKNOWN). The pointer moved already.
  */
 export function stillCurrent(t: TargetHandle, call: ToolCall, rec: FrameRecord): void {
   try {
     t.frames.toSource(call.session, { x: 0, y: 0 }, rec.id);
   } catch (e) {
-    if (!isControlError(e) || e.body.code !== 'FRAME_STALE') throw e;
+    if (!isControlError(e)) throw e;
     throw override(e, { situation: `${e.body.situation}; the pointer was moved, nothing was pressed`, input: 'sent', retryable: false });
   }
 }

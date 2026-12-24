@@ -493,7 +493,7 @@ export class PikvmTargetBackend implements TargetBackend {
 
   private async key(stroke: KeyStroke, signal: AbortSignal): Promise<void> {
     this.requireConnected('input', true);
-    await this.client.input('/api/hid/events/send_key', { key: stroke.code, state: stroke.down ? 'true' : 'false' }, signal);
+    await this.client.input('/api/hid/events/send_key', { key: stroke.code, state: stroke.down ? 'true' : 'false' }, signal, { settle: stroke.down });
   }
 
   /**
@@ -611,7 +611,7 @@ export class PikvmTargetBackend implements TargetBackend {
       throw err('INVALID_ARGUMENT', `this target has no ${b} button`, { cause: 'button_unsupported', input: 'not_sent' });
     }
     this.requireConnected('input', true);
-    await this.client.input('/api/hid/events/send_mouse_button', { button: b, state: down ? 'true' : 'false' }, signal);
+    await this.client.input('/api/hid/events/send_mouse_button', { button: b, state: down ? 'true' : 'false' }, signal, { settle: down });
   }
 
   /**

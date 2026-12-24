@@ -848,7 +848,7 @@ export interface TargetRuntime extends TargetHandle {
   idle disconnect. A release that lacks only a pointer position (RFB after a reconnect) is not retried:
   the next move carries it. A key that the session was holding already stays held when repeating its
   key-down fails.
-- **A cancelled input request to kvmd** gets 1 s to finish before it is dropped, and the call fails as
+- **A cancelled key-down or press on kvmd** gets 1 s to finish before it is dropped, and the call fails as
   cancelled either way. Each request has its own turn at kvmd, so a key-up sent while the key-down is still on its
   way could arrive first and leave the key down.
 - **Authentication failures are never retried automatically.** VNC servers block an address after

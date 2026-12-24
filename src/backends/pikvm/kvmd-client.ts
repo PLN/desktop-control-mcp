@@ -7,7 +7,7 @@ import type { PikvmConfig } from './config.js';
 
 /** One API request may take this long before it counts as unreachable. */
 export const REQUEST_TIMEOUT_MS = 10_000;
-/** How long a cancelled input request may still finish. Dropped at once, kvmd could act on it after the release that follows it. */
+/** How long a cancelled key-down or press may still finish. Dropped at once, kvmd could act on it after the release that follows it. */
 export const INPUT_SETTLE_MS = 1000;
 /** A snapshot is a JPEG of the current picture; allow headroom for occasional uStreamer hiccups while no-signal is guarded separately. */
 export const SNAPSHOT_TIMEOUT_MS = 8_000;
@@ -98,6 +98,8 @@ export interface RequestOpts {
   timeoutMs?: number;
   /** Text body (POST /api/hid/print). */
   text?: string;
+  /** A key-down or press: cancelled, it still gets INPUT_SETTLE_MS. Not for releases, whose signals are deadlines. */
+  settle?: boolean;
 }
 
 export class KvmdClient {
@@ -173,7 +175,7 @@ export class KvmdClient {
       throw abortedError(signal, `the call was cancelled before ${what}`, { target: this.target, ...(purpose === 'input' ? { input: 'not_sent' as const } : {}) });
     }
     const timeoutMs = opts.timeoutMs ?? REQUEST_TIMEOUT_MS;
-    const settle = purpose === 'input' ? settling(signal) : null;
+    const settle = opts.settle ? settling(signal) : null;
     const sig = AbortSignal.any([settle?.signal ?? signal, AbortSignal.timeout(timeoutMs)]);
     let res: Awaited<ReturnType<typeof fetch>>;
     let text: string;
@@ -192,7 +194,7 @@ export class KvmdClient {
       });
       text = (await readBody(res, MAX_JSON_BYTES, this.target, what)).toString('utf8');
       // Cancelled meanwhile: the caller is told so, as if the request had been dropped.
-      if (purpose === 'input') signal.throwIfAborted();
+      if (opts.settle) signal.throwIfAborted();
     } catch (e) {
       throw this.transportError(e, what, signal, sig, timeoutMs, purpose);
     } finally {

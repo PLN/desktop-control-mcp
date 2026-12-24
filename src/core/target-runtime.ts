@@ -448,7 +448,8 @@ export class TargetRuntimeImpl implements TargetHandle {
     if (this.cleanupRecord.size === 0) return;
     const released: string[] = [];
     const notSent: string[] = [];
-    const signal = AbortSignal.timeout(budgetMs);
+    // A round that is running when the server shuts down gives way: the shutdown releases everything itself.
+    const signal = this.shuttingDown ? AbortSignal.timeout(budgetMs) : AbortSignal.any([AbortSignal.timeout(budgetMs), this.shutdownCtl.signal]);
     for (const [id, owed] of [...this.cleanupRecord]) {
       if (signal.aborted) {
         if (id.startsWith('button ')) this.pointer.noteReleaseOwed(id);
