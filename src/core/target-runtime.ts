@@ -428,7 +428,11 @@ export class TargetRuntimeImpl implements TargetHandle {
   }
 
   private onDisconnected(error: ErrorBody | undefined): void {
-    this.liveCtl.abort(err('SESSION_LOST', 'the connection to the target was lost', { target: this.name, retryable: true, ...(error ? { details: { error } } : {}) }));
+    const lost = err('SESSION_LOST', 'the connection to the target was lost', { target: this.name, retryable: true, ...(error ? { details: { error } } : {}) });
+    // This error stays the abort reason until the next connect. Until its stack is formatted, V8 keeps
+    // the receivers of the captured calls: here the closed connection with its whole framebuffer.
+    void lost.stack;
+    this.liveCtl.abort(lost);
     this.pointer.invalidate();
     for (const h of this.gate.takeHolds()) this.cleanupRecord.add(h.id);
     this.probeCache = null;

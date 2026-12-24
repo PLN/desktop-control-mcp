@@ -7,12 +7,12 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import type { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { Gate, Secret } from '../../api/common.js';
 import type { AccessTransport, FrontendHost, RunningTransport, Session } from '../../api/frontend.js';
 import { parseCeiling } from '../../core/arm.js';
 import { bearerSource, BEARER_CREDENTIAL, checkBearer, describeBearerSource, MIN_BEARER_CHARS } from '../../core/bearer.js';
 import { ConfigError } from '../../core/errors.js';
+import { JsonResponseTransport } from './json-transport.js';
 import { clientName, createMcpServer } from './mcp-common.js';
 
 export const MAX_BODY_BYTES = 1024 * 1024;
@@ -42,6 +42,8 @@ export interface RunningHttp extends RunningTransport {
   readonly port: number;
   /** Open sessions (tests, status). */
   sessions(): number;
+  /** Requests the open sessions still keep an entry for (tests). */
+  retainedRequests(): number;
 }
 
 function intVar(env: NodeJS.ProcessEnv, name: string, min: number, max: number, fallback: number): number {
@@ -58,7 +60,7 @@ function digest(s: string): Buffer {
 interface Entry {
   id: string;
   server: McpServer;
-  transport: StreamableHTTPServerTransport;
+  transport: JsonResponseTransport;
   session: Session | null;
   lastUsed: number;
   /** Responses of requests still being answered. */
@@ -79,6 +81,8 @@ class HttpFront {
   }
 
   count(): number { return this.sessions.size; }
+
+  retained(): number { return [...this.sessions.values()].reduce((n, e) => n + e.transport.retained(), 0); }
 
   startReaper(): void {
     this.reaper = setInterval(() => { void this.reap(); }, Math.min(60_000, Math.max(1000, this.cfg.idleMs / 4)));
@@ -207,9 +211,8 @@ class HttpFront {
     this.pending++;
     let entry: Entry | null = null;
     try {
-      const transport = new StreamableHTTPServerTransport({
+      const transport = new JsonResponseTransport({
         sessionIdGenerator: () => randomUUID(),
-        enableJsonResponse: true,
         onsessioninitialized: (sid) => {
           if (entry) {
             entry.id = sid;
@@ -379,6 +382,7 @@ export const mcpHttp: AccessTransport<HttpConfig> = {
       describe: `MCP Streamable ${scheme} on ${config.host}:${addr.port}/mcp, armed: ${armed}`,
       port: addr.port,
       sessions: () => front.count(),
+      retainedRequests: () => front.retained(),
       close() {
         closing ??= (async () => {
           await front.close();

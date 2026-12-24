@@ -126,6 +126,24 @@ test('HTTP sessions: unarmed by default, prompts and the guide tool, the session
   }
 });
 
+test('an open HTTP session does not keep the responses it has delivered', async () => {
+  const r = await start();
+  try {
+    const { client, transport } = await connect(r.url);
+    const shots = await Promise.all([1, 2, 3].map(() => client.callTool({ name: 'desktop_screenshot', arguments: {} })));
+    for (const s of shots) assert.equal(s.isError, undefined);
+    // A batch gets one answer with every response in it (protocol versions up to 2025-03-26 allow it).
+    const batch = await post(r.url, { authorization: `Bearer ${BEARER}`, 'mcp-session-id': transport.sessionId!, 'mcp-protocol-version': '2025-03-26' },
+      JSON.stringify([{ jsonrpc: '2.0', id: 'b1', method: 'tools/list' }, { jsonrpc: '2.0', id: 'b2', method: 'ping' }]));
+    assert.deepEqual((await batch.json() as { id: string }[]).map((m) => m.id).sort(), ['b1', 'b2']);
+    assert.equal(r.http.sessions(), 1);
+    assert.equal(r.http.retainedRequests(), 0);
+    await client.close();
+  } finally {
+    await r.close();
+  }
+});
+
 test('HTTP DELETE ends the session and releases the input it holds', async () => {
   const r = await start({ DCM_HTTP_ARM: 'input' });
   try {

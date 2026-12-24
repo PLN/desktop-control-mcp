@@ -3,6 +3,8 @@
 // in review.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { errorOf, ok, sleep, startHarness, type Harness } from '../support/harness.js';
 
 const XK = { Shift_L: 0xffe1, a: 0x61, A: 0x41, exclam: 0x21, one: 0x31 };
@@ -440,5 +442,18 @@ test('a session closed while its screenshot is being encoded gets no frame store
     frames.host.noteEpoch = noteEpoch;
     assert.equal(errorOf(r).code, 'SESSION_LOST');
     assert.equal(frames.store.sessions.has(s.id), false, 'the closed session has no frames');
+  });
+});
+
+test('a target that lost its connection does not keep its framebuffer', async () => {
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc') as () => void;
+  await withHarness({}, async (h) => {
+    ok(await h.call('desktop_screenshot', {}));
+    const conn = new WeakRef((runtime(h).backend as unknown as { conn: object }).conn);
+    h.mock.kick();
+    await until(() => runtime(h).backend.session().state !== 'connected');
+    for (let i = 0; i < 40 && conn.deref(); i++) { await sleep(25); gc(); }
+    assert.ok(conn.deref() === undefined, 'the closed connection, which owns the framebuffer, is still reachable');
   });
 });
