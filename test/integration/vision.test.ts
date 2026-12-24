@@ -200,6 +200,36 @@ test('a frameId alone means the display it shows, and a display that contradicts
   assert.equal(h.mock.pointers().at(-1)!.x, 220, 'a display that agrees with the frame is fine');
 }, { displays: [{ name: 'left', x: 0, y: 0, width: 160, height: 200 }, { name: 'right', x: 160, y: 0, width: 160, height: 200 }], defaultDisplay: 'left' }));
 
+test('a display that moves while the pointer is on its way: click_text and scroll send no click or wheel event', async () => {
+  const halves = (split: number) => [{ id: 1, x: 0, y: 0, width: split, height: 200, flags: 0 }, { id: 2, x: split, y: 0, width: 320 - split, height: 200, flags: 0 }];
+  for (const [tool, args] of [['desktop_click_text', { text: 'save', display: 'd2' }], ['desktop_mouse_scroll', { x: 20, y: 20, dy: 1 }]] as const) {
+    const ocr = new FakeOcr();
+    ocr.words = [{ text: 'Save', colour: BLUE }];
+    const h = await startHarness({ ocr, mock: { screens: halves(160) } });
+    h.mock.edsOnFull = true;
+    try {
+      h.mock.paint({ x: 180, y: 20, width: 40, height: 12 }, BLUE);
+      ok(await h.call('desktop_screenshot', {}));
+      ok(await h.call('desktop_screenshot', { display: 'd2' }));
+      const rt = h.core.runtimes.get('lab')!;
+      const moveTo = rt.pointer.moveTo.bind(rt.pointer);
+      rt.pointer.moveTo = async (req, signal) => {
+        const o = await moveTo(req, signal);
+        const { rev } = rt.frames.displays();
+        await h.mock.resize(320, 200, 'eds', halves(240));
+        for (let i = 0; i < 100 && rt.frames.displays().rev === rev; i++) await sleep(10);
+        return o;
+      };
+      const e = errorOf(await h.call(tool, args));
+      assert.deepEqual([e.code, e.input], ['FRAME_STALE', 'sent'], tool);
+      await sleep(50);
+      assert.ok(h.mock.pointers().length > 0 && h.mock.pointers().every((p) => p.mask === 0), tool);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
 test('click_text on a display too large to read is refused before the router connects', () => withOcr(async (h) => {
   const e = errorOf(await h.call('desktop_click_text', { text: 'File' }));
   assert.equal(e.code, 'OCR_REGION_TOO_LARGE');

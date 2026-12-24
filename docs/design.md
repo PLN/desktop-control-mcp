@@ -843,9 +843,14 @@ export interface TargetRuntime extends TargetHandle {
 - **Releases that fail while connected** (a kvmd request that times out or answers 500) go into the same
   record: a key-down or press whose arrival is unknown, and a key-up or button-up that could not be sent.
   Nobody holds these, so the runtime sends their releases itself: after 1 s, 2 s and 5 s, then every
-  `heldInputMaxMs`; and at once when a session closes and at shutdown. Until then they postpone the idle
-  disconnect. A release that lacks only a pointer position (RFB after a reconnect) is not retried: the
-  next move carries it.
+  `heldInputMaxMs`; and at once when the session that left them closes and at shutdown. One that fails
+  goes to the back of the record, so a slow one does not use up every round. Until then they postpone the
+  idle disconnect. A release that lacks only a pointer position (RFB after a reconnect) is not retried:
+  the next move carries it. A key that the session was holding already stays held when repeating its
+  key-down fails.
+- **A cancelled input request to kvmd** gets 1 s to finish before it is dropped, and the call fails as
+  cancelled either way. Each request has its own turn at kvmd, so a key-up sent while the key-down is still on its
+  way could arrive first and leave the key down.
 - **Authentication failures are never retried automatically.** VNC servers block an address after
   repeated failures. `AUTH_FAILED` is cached for 30 s: calls in that window fail at once with the same
   error and `retryAfterMs`.

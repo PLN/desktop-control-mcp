@@ -65,6 +65,8 @@ export interface ShotRequest {
   maxAgeMs?: number;
   /** When true (wake), refresh the whole display before evaluating blankness even if region is set. */
   refreshDisplay?: boolean;
+  /** false: return the record without storing it; store it with remember() once the caller gets it. Default true. */
+  register?: boolean;
 }
 export interface Shot {
   record: FrameRecord;
@@ -97,7 +99,7 @@ export interface FramePipeline {
    */
   pixels(session: Session, req: ShotRequest, signal: AbortSignal, opts?: PixelsOptions): Promise<{ image: RawImage; record: FrameRecord }>;
   /**
-   * Stores a record that pixels() made with `register: false`, after the same staleness checks as
+   * Stores a record that shot() or pixels() made with `register: false`, after the same staleness checks as
    * any other frame: FRAME_STALE or SESSION_LOST when the screen it addressed is gone.
    */
   remember(record: FrameRecord, session: Session): void;

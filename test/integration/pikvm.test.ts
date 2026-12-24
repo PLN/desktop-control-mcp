@@ -628,7 +628,7 @@ test('a key left down by a failed request is released by itself, when the sessio
         assert.deepEqual([...h.kvm.keysDown], ['ControlLeft'], name);
         if (end === 'session close') await h.session.close();
         else if (end === 'shutdown') await h.core.shutdown();
-        else for (let i = 0; i < 100 && h.kvm.keysDown.size > 0; i++) await sleep(30);
+        else for (let i = 0; i < 100 && (h.kvm.keysDown.size > 0 || h.core.runtimes.get('kvm')!.pendingCleanup().length > 0); i++) await sleep(30);
         assert.deepEqual([...h.kvm.keysDown], [], `${name}, ${end}`);
         assert.deepEqual(h.core.runtimes.get('kvm')!.pendingCleanup(), [], `${name}, ${end}`);
       } finally {
@@ -667,6 +667,72 @@ test('a key held on purpose after a failed release is not released by the retry'
     await sleep(1300);                                 // past the first retry
     assert.deepEqual([...h.kvm.keysDown], ['ControlLeft']);
   } finally {
+    await h.close();
+  }
+});
+
+test('a session that closes while its key-down is on the way: the release follows the key-down', async () => {
+  const h = await startKvm();
+  try {
+    ok(await h.call('desktop_screenshot', {}));
+    // Only the key-down is slow: a release sent meanwhile would arrive first.
+    h.kvm.inputFault = (_p, q) => { h.kvm.inputDelayMs = q.state === 'true' ? 250 : 0; return null; };
+    const p = h.call('desktop_key', { key: 'ControlLeft', action: 'down' });
+    await sleep(100);
+    await h.session.close();
+    errorOf(await p);
+    await sleep(300);                                  // whatever is still on the way arrives
+    assert.deepEqual(keyEvents(h, 'ControlLeft').map((e) => e.down), [true, false]);
+    assert.deepEqual(h.core.runtimes.get('kvm')!.pendingCleanup(), []);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a repeated key-down that fails leaves the key held as it was', async () => {
+  const h = await startKvm();
+  try {
+    ok(await h.call('desktop_key', { key: 'ControlLeft', action: 'down' }));
+    h.kvm.inputFault = (p, q) => (p.endsWith('send_key') && q.state === 'true' ? 'after' : null);
+    errorOf(await h.call('desktop_key', { key: 'ControlLeft', action: 'down' }));
+    h.kvm.inputFault = null;
+    await sleep(1300);                                 // past the first retry
+    assert.deepEqual([...h.kvm.keysDown], ['ControlLeft']);
+    ok(await h.call('desktop_key', { key: 'ControlLeft', action: 'up' }));
+    assert.deepEqual([...h.kvm.keysDown], []);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a release that keeps failing is not tried again for every other session that closes', async () => {
+  const h = await startKvm();
+  try {
+    let ups = 0;
+    h.kvm.inputFault = (p, q) => (p.endsWith('send_key') && q.state === 'false' && ++ups ? 'before' : null);
+    errorOf(await h.call('desktop_key', { key: 'Ctrl+C' }));
+    const before = ups;
+    await Promise.all(Array.from({ length: 10 }, () => h.core.router.openSession({ transport: 'test', ceiling: new Set(['input']) }).close()));
+    assert.equal(ups, before);
+  } finally {
+    h.kvm.inputFault = null;
+    await h.close();
+  }
+});
+
+test('a release that is too slow every time does not keep the next one from its turn', async () => {
+  const h = await startKvm();
+  try {
+    h.kvm.inputFault = (p, q) => (p.endsWith('send_key') && q.state === 'false' ? 'before' : null);
+    errorOf(await h.call('desktop_key', { key: 'Ctrl+C' }));
+    // C takes longer than a round of retries gets. Closing the session starts the first round.
+    h.kvm.inputFault = (_p, q) => { h.kvm.inputDelayMs = q.key === 'KeyC' ? 3500 : 0; return null; };
+    await h.session.close();
+    for (let i = 0; i < 100 && h.kvm.keysDown.has('ControlLeft'); i++) await sleep(30);
+    assert.ok(!h.kvm.keysDown.has('ControlLeft'), 'Ctrl gets its turn');
+  } finally {
+    h.kvm.inputFault = null;
+    h.kvm.inputDelayMs = 0;
     await h.close();
   }
 });

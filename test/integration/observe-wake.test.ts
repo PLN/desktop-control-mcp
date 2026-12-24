@@ -67,6 +67,24 @@ test('wake: a black picture gets one F15 and the picture that follows; a visible
   }
 });
 
+test('a wake that is refused does not change which display the next click means', async () => {
+  const h = await startHarness({ target: { displays: [{ name: 'left', x: 0, y: 0, width: 160, height: 200 }, { name: 'right', x: 160, y: 0, width: 160, height: 200 }], defaultDisplay: 'left' } });
+  try {
+    h.mock.paint({ x: 0, y: 0, width: 160, height: 200 }, [0, 0, 0]);
+    h.mock.paint({ x: 160, y: 0, width: 160, height: 200 }, [120, 130, 140]);
+    const b = h.openSession();
+    ok(await h.call('desktop_screenshot', { display: 'right' }, b));
+    ok(await h.call('desktop_key', { key: 'Control', action: 'down' }));
+    assert.equal(errorOf(await h.call('desktop_screenshot', { display: 'left', wake: true }, b)).code, 'INPUT_HELD');
+    ok(await h.call('desktop_key', { key: 'Control', action: 'up' }));
+    ok(await h.call('desktop_mouse_click', { x: 11, y: 7 }, b));
+    await h.mock.waitFor(() => h.mock.pointers().length >= 3);
+    assert.ok(h.mock.pointers().every((p) => p.x === 171), JSON.stringify(h.mock.pointers()));
+  } finally {
+    await h.close();
+  }
+});
+
 test('wake needs input armed: refused as DISARMED without a key, while a plain screenshot works', async () => {
   const h = await startHarness({ target: { armInput: false } });
   try {

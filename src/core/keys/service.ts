@@ -91,8 +91,9 @@ export class KeyboardServiceImpl implements KeyboardService {
       await this.facet().key({ code, down: true }, AbortSignal.any([signal, live]));
     } catch (e) {
       if (notSent(e)) throw e;
-      // The key-down may have arrived. The caller was not told it is held, so it is released.
-      this.host.unreleased([id]);
+      // The key-down may have arrived. The caller was not told it is held, so it is released; unless
+      // the session was holding it already, which this repeat does not change.
+      if (!this.host.gate.held().some((h) => h.id === id)) this.host.unreleased([id]);
       throw partial(e, true, 'unknown');
     }
     if (live.aborted) {

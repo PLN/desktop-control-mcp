@@ -5,7 +5,7 @@ import type { FrameRecord, MoveOutcome, OcrResult, OcrWord } from '../../api/ser
 import { systemClock } from '../../core/clock.js';
 import { err } from '../../core/errors.js';
 import { findPhrase, type TextMatch } from '../../core/ocr/match.js';
-import { convergenceError } from './core.js';
+import { convergenceError, stillCurrent } from './core.js';
 import { f, type Infer } from '../../core/schema.js';
 import { DEFAULT_WAIT_MS, MAX_WAIT_MS, waitFor, type WaitCondition } from '../../core/wait.js';
 import {
@@ -160,6 +160,7 @@ const desktopClickText: ToolDefinition<Infer<typeof clickTextArgs>> = {
     } catch (e) {
       throw convergenceError(e, t, record, null);
     }
+    stillCurrent(t, call, record);
     await afterInput(true, () => t.pointer.click(b, count, call.signal));
     const verb = count === 1 ? 'clicked' : count === 2 ? 'double-clicked' : 'triple-clicked';
     const conf = o.uncertaintyPx ? `${o.confidence}, ±${o.uncertaintyPx} px` : o.confidence;

@@ -64,7 +64,7 @@ export function convergenceError(e: unknown, t: TargetHandle, rec: FrameRecord |
  * Right before a press, the frame the coordinates came from must still address the screen: a resize,
  * reconnect or layout change during the move refuses the press (FRAME_STALE). The pointer moved already.
  */
-function stillCurrent(t: TargetHandle, call: ToolCall, rec: FrameRecord): void {
+export function stillCurrent(t: TargetHandle, call: ToolCall, rec: FrameRecord): void {
   try {
     t.frames.toSource(call.session, { x: 0, y: 0 }, rec.id);
   } catch (e) {
@@ -167,7 +167,9 @@ async function screenshotWithWake(t: TargetHandle, args: ScreenshotArgs, req: Re
   let asleep: unknown = null;
   const wakeReq = { ...req, refreshDisplay: true };
   try {
-    first = await t.frames.shot(call.session, wakeReq, call.signal);
+    // Not the default frame until it is returned: when the wake is refused the caller never sees it,
+    // and its next click must not land on a display it did not look at.
+    first = await t.frames.shot(call.session, { ...wakeReq, register: false }, call.signal);
   } catch (e) {
     const ce = toControlError(e);
     if (ce.body.code === 'NO_PICTURE' && ce.body.cause === 'host_off') {
@@ -181,6 +183,7 @@ async function screenshotWithWake(t: TargetHandle, args: ScreenshotArgs, req: Re
     if (ce.body.code !== 'NO_PICTURE' || ce.body.cause !== 'display_asleep') throw override(ce, { input: 'not_sent' });
     asleep = ce;
   }
+  if (first && (first.picture.state !== 'blank' || !t.options.canWake)) t.frames.remember(first.record, call.session);
   if (first && first.picture.state !== 'blank') return screenshotResult(t.name, first, { wake: { sent: null, reason: 'the picture was not black' } });
   if (!t.options.canWake) {
     if (first) return screenshotResult(t.name, first, { wake: { sent: null, reason: 'this target has no wake input' } }, '\nThis target has no wake input; nothing was sent.');
@@ -453,6 +456,7 @@ const desktopMouseScroll: ToolDefinition<Infer<typeof scrollArgs>> = {
       } catch (e) {
         throw convergenceError(e, t, m.record, null);
       }
+      stillCurrent(t, call, m.record);
       moved = true;
     } else {
       moved = await t.pointer.followReported(call.signal);

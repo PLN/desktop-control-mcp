@@ -177,7 +177,7 @@ export class FramePipelineImpl implements FramePipeline {
         display: name, source, image: size,
         kind: located.regionSrc ? 'region' : 'view', requestSeq, createdAt: this.host.clock.now(),
       };
-      this.publish(record, session);
+      if (req.register !== false) this.publish(record, session);
       // Blankness is judged over the display, not a zoomed region of it (§6.5): a black corner of a
       // lit screen is not a sleeping display.
       const pictureRect = located.regionSrc ? (this.displayRect(name, frame) ?? source) : source;

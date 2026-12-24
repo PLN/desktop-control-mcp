@@ -7,6 +7,8 @@ import type { PikvmConfig } from './config.js';
 
 /** One API request may take this long before it counts as unreachable. */
 export const REQUEST_TIMEOUT_MS = 10_000;
+/** How long a cancelled input request may still finish. Dropped at once, kvmd could act on it after the release that follows it. */
+export const INPUT_SETTLE_MS = 1000;
 /** A snapshot is a JPEG of the current picture; allow headroom for occasional uStreamer hiccups while no-signal is guarded separately. */
 export const SNAPSHOT_TIMEOUT_MS = 8_000;
 
@@ -171,7 +173,8 @@ export class KvmdClient {
       throw abortedError(signal, `the call was cancelled before ${what}`, { target: this.target, ...(purpose === 'input' ? { input: 'not_sent' as const } : {}) });
     }
     const timeoutMs = opts.timeoutMs ?? REQUEST_TIMEOUT_MS;
-    const sig = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+    const settle = purpose === 'input' ? settling(signal) : null;
+    const sig = AbortSignal.any([settle?.signal ?? signal, AbortSignal.timeout(timeoutMs)]);
     let res: Awaited<ReturnType<typeof fetch>>;
     let text: string;
     try {
@@ -188,8 +191,12 @@ export class KvmdClient {
         ...(opts.text !== undefined ? { body: opts.text } : {}),
       });
       text = (await readBody(res, MAX_JSON_BYTES, this.target, what)).toString('utf8');
+      // Cancelled meanwhile: the caller is told so, as if the request had been dropped.
+      if (purpose === 'input') signal.throwIfAborted();
     } catch (e) {
       throw this.transportError(e, what, signal, sig, timeoutMs, purpose);
+    } finally {
+      settle?.done();
     }
     this.refuseRedirect(res, what, purpose);
     let json: { ok?: unknown; result?: unknown } = {};
@@ -337,4 +344,19 @@ function describeError(e: unknown): string {
     if (typeof m === 'string' && m && !msgs.includes(m)) msgs.push(m);
   }
   return msgs.join(': ') || String(e);
+}
+
+/** Aborts INPUT_SETTLE_MS after `signal` does, with its reason. */
+function settling(signal: AbortSignal): { signal: AbortSignal; done(): void } {
+  const ctl = new AbortController();
+  let timer: NodeJS.Timeout | null = null;
+  const onAbort = () => { timer = setTimeout(() => ctl.abort(signal.reason), INPUT_SETTLE_MS); };
+  signal.addEventListener('abort', onAbort, { once: true });
+  return {
+    signal: ctl.signal,
+    done() {
+      signal.removeEventListener('abort', onAbort);
+      if (timer) clearTimeout(timer);
+    },
+  };
 }

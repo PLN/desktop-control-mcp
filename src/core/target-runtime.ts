@@ -441,7 +441,8 @@ export class TargetRuntimeImpl implements TargetHandle {
   /**
    * Key-up and button-up for everything in the cleanup record: on a new connection before acquire
    * resolves for anyone, later inside an InputGate slot. An entry leaves the record only when its
-   * release was sent.
+   * release was sent; one that failed goes to the back, so that a slow release that uses up the
+   * budget does not keep the others from their turn next time.
    */
   private async replayCleanup(reason: string, budgetMs = 2000): Promise<void> {
     if (this.cleanupRecord.size === 0) return;
@@ -449,6 +450,11 @@ export class TargetRuntimeImpl implements TargetHandle {
     const notSent: string[] = [];
     const signal = AbortSignal.timeout(budgetMs);
     for (const [id, owed] of [...this.cleanupRecord]) {
+      if (signal.aborted) {
+        if (id.startsWith('button ')) this.pointer.noteReleaseOwed(id);
+        notSent.push(`${id}: no time left`);
+        continue;
+      }
       try {
         await this.sendRelease(id, signal);
         this.cleanupRecord.delete(id);
@@ -458,6 +464,10 @@ export class TargetRuntimeImpl implements TargetHandle {
         if (id.startsWith('button ')) this.pointer.noteReleaseOwed(id);
         const ce = toControlError(e, this.deps.redactor);
         owed.awaitsMove = ce.body.code === 'POINTER_POSITION_UNKNOWN';
+        if (this.cleanupRecord.get(id) === owed) {
+          this.cleanupRecord.delete(id);
+          this.cleanupRecord.set(id, owed);
+        }
         notSent.push(`${id}: ${ce.body.code}${ce.body.cause ? `/${ce.body.cause}` : ''}`);
       }
     }
@@ -560,7 +570,9 @@ export class TargetRuntimeImpl implements TargetHandle {
     } catch (e) {
       this.log.warn('could not release input of a closed session', { target: this.name, session: sessionId, error: e });
     }
-    await this.releaseOwed(reason);
+    // Only for what this session left: other sessions' releases have their own retries, and every
+    // attempt takes a turn in the input queue.
+    if (this.owedNow().some((id) => this.cleanupRecord.get(id)!.session === sessionId)) await this.releaseOwed(reason);
   }
 
   /** Holds whose release failed and whose owner is gone move to the cleanup record. */
