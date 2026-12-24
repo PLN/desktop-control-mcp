@@ -50,9 +50,12 @@ export function parseOcrConfig(env: NodeJS.ProcessEnv): OcrConfig {
   };
 }
 
-/** Without this server's own settings: they may hold the HTTP bearer, and tesseract needs none of them. */
+/**
+ * Without this server's own settings: they may hold the HTTP bearer, and tesseract needs none of them.
+ * Windows matches names in any case.
+ */
 function childEnv(): NodeJS.ProcessEnv {
-  const own = Object.entries(process.env).filter(([k]) => !k.startsWith('DCM_') && k !== 'CREDENTIALS_DIRECTORY');
+  const own = Object.entries(process.env).filter(([k]) => !/^(DCM_|CREDENTIALS_DIRECTORY$)/i.test(k));
   return { ...Object.fromEntries(own), OMP_THREAD_LIMIT: '1' };
 }
 

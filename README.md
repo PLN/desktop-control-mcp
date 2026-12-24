@@ -18,7 +18,7 @@ One set of tools works for every machine, however it is reached:
   There the server watches the cursor and corrects it before it clicks.
 - **Keys and buttons do not stay stuck.** Held input belongs to a session and is released when that
   session ends, goes quiet or loses its connection.
-- **Status checks are passive.** They do not log in, start a stream or send input.
+- **Status checks are passive.** They do not log in to a desktop, start a stream or send input.
 - **Every target is look-only until you arm it.** Input, clipboard, media and power are separate switches.
 
 **Status:** version 0.1.0, in regular use by its author. Tested live against TightVNC 2.8, Proxmox VE 9.3 and
@@ -170,7 +170,7 @@ desktop-control-mcp call desktop_mouse_click '{"x":640,"y":360}' --session s.jso
 ```
 
 `desktop-control-mcp` stands for `node dist/main.js`. The JSON arguments are quoted for Linux, macOS and
-PowerShell 7; `cmd.exe` and Windows PowerShell 5.1 need `"{\"maxWidth\":1280}"`.
+PowerShell 7; `cmd.exe` needs `"{\"maxWidth\":1280}"` and Windows PowerShell 5.1 `'{\"maxWidth\":1280}'`.
 
 With Docker, run a command in the container:
 

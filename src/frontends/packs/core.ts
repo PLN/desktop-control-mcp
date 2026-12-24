@@ -119,7 +119,7 @@ function statusText(s: TargetStatus): string {
 }
 const desktopStatus: ToolDefinition<Infer<typeof statusArgs>> = {
   name: 'desktop_status',
-  description: 'Is a target usable right now, and if not, why. Passive: it sends no input, logs in nowhere and starts no capture.',
+  description: 'Is a target usable right now, and if not, why. Passive: it sends no input, does not log in to the desktop and starts no capture.',
   input: statusArgs, scope: 'fleet', needs: [], gates: [], stateless: true, readOnly: true,
   sendsInput: () => false,
   async run(args, call) {

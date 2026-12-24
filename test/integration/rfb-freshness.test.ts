@@ -113,10 +113,11 @@ test('metadata-only updates: seq does not move and best-effort does not count th
     await m.sendUpdate([{ kind: 'eds', width: 64, height: 48, screens: m.screens }]);
     const f = await p;
     assert.equal(f.freshness, 'best-effort');
-    assert.equal(c.seq, seq, 'seq does not move');
     // The quiet window is paused during metadata updates, not started over: it ends 60 ms of quiet
     // after the capture began, well after the updates at about 15 ms.
     assert.ok(Date.now() - t0 >= 55, 'returned by the quiet window, not on a metadata update');
+    for (let i = 0; i < 100 && !c.pointerPosition; i++) await sleep(10);  // a busy machine may read the updates later
+    assert.equal(c.seq, seq, 'seq does not move');
     assert.deepEqual(c.pointerPosition && { x: c.pointerPosition.x, y: c.pointerPosition.y }, { x: 3, y: 4 });
   } finally { c.close(); await m.close(); }
 });
