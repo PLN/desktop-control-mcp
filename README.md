@@ -132,7 +132,8 @@ screenshot once the action has settled, and `desktop_wait_for` replaces sleeping
 ## Running it as a service
 
 Over HTTP one server can serve several agents. It needs a bearer token of at least 32 characters and refuses
-to start without one. HTTP sessions are look-only until you set `DCM_HTTP_ARM`, even on armed targets.
+to start without one. With several clients, give each its own
+[named token](docs/configuration.md#named-tokens). HTTP sessions are look-only until you set `DCM_HTTP_ARM`, even on armed targets.
 
 **Docker.** The image includes `tesseract`, runs as a normal user and works with a read-only file system. The
 steps to create the token and the target file are at the top of

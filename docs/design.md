@@ -2494,7 +2494,9 @@ target's own flags.
 
 - **Bearer token, fail closed.** The server refuses to start in HTTP mode without a token of at least 32
   characters from `DCM_HTTP_BEARER_FILE`, the systemd credential `dcm-http-bearer`, or
-  `DCM_HTTP_BEARER`; a token with surrounding whitespace is a configuration error. Every request except
+  `DCM_HTTP_BEARER`, or from the files in `DCM_HTTP_BEARER_DIR`, each a token named after its file; a
+  token with surrounding whitespace is a configuration error. Sessions log the token's name and only
+  accept the token that opened them. Every request except
   `GET /healthz` needs `Authorization: Bearer <token>`; the comparison is constant-time over SHA-256
   digests of both sides. A missing or wrong token is 401 with no body detail. `/healthz` answers `ok`
   and nothing else.
@@ -2933,6 +2935,7 @@ host is exposed to a new risk until a target of that kind is added to a registry
 | `DCM_TARGETS_FILE` / `DCM_TARGETS` | — | The registry (§10.1). One is required |
 | `DCM_HTTP_PORT` | unset | Serve MCP over HTTP on this port instead of stdio |
 | `DCM_HTTP_HOST` | `127.0.0.1` | Bind address |
+| `DCM_HTTP_BEARER_DIR` | — | Directory of named bearer tokens, one file each. Read by the server only |
 | `DCM_HTTP_BEARER_FILE` / `DCM_HTTP_BEARER` | — | Bearer token; also the systemd credential `dcm-http-bearer`. Read by the server and by `call` |
 | `DCM_HTTP_ALLOWED_ORIGINS` | empty | Comma-separated origins accepted in an `Origin` header |
 | `DCM_HTTP_TLS_CERT_FILE`, `DCM_HTTP_TLS_KEY_FILE` | unset | Serve HTTPS directly |

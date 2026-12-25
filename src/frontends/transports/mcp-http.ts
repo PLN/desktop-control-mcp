@@ -10,7 +10,7 @@ import type { Server as McpServer } from '@modelcontextprotocol/sdk/server/index
 import type { Gate, Secret } from '../../api/common.js';
 import type { AccessTransport, FrontendHost, RunningTransport, Session } from '../../api/frontend.js';
 import { parseCeiling } from '../../core/arm.js';
-import { bearerSource, BEARER_CREDENTIAL, checkBearer, describeBearerSource, MIN_BEARER_CHARS } from '../../core/bearer.js';
+import { type NamedBearer, serverBearers } from '../../core/bearer.js';
 import { ConfigError } from '../../core/errors.js';
 import { JsonResponseTransport } from './json-transport.js';
 import { clientName, createMcpServer } from './mcp-common.js';
@@ -19,6 +19,9 @@ export const MAX_BODY_BYTES = 1024 * 1024;
 export const DEFAULT_MAX_SESSIONS = 64;
 export const SESSION_IDLE_MS = 24 * 60 * 60 * 1000;
 export const RETRY_AFTER_SECONDS = 60;
+/** A client that keeps sending a wrong token is logged this often per address, not per request. */
+const REFUSAL_LOG_MS = 60_000;
+const REFUSAL_LOG_ADDRESSES = 1000;
 /**
  * Ending a session waits this long for its running calls to finish their releases and for their
  * responses to be written; a response still open after it is answered with an error.
@@ -28,7 +31,7 @@ export const SESSION_CLOSE_BUDGET_MS = 5000;
 export interface HttpConfig {
   host: string;
   port: number;
-  bearer: Secret;
+  bearers: readonly NamedBearer[];
   allowedOrigins: ReadonlySet<string>;
   maxSessions: number;
   ceiling: ReadonlySet<Gate>;
@@ -59,6 +62,8 @@ function digest(s: string): Buffer {
 
 interface Entry {
   id: string;
+  /** The name of the token that opened it; no other token can use it. */
+  readonly token: string;
   server: McpServer;
   transport: JsonResponseTransport;
   session: Session | null;
@@ -72,12 +77,13 @@ interface Entry {
 class HttpFront {
   private readonly sessions = new Map<string, Entry>();
   private pending = 0;
-  private readonly expected: Buffer;
+  private readonly expected: readonly { name: string; digest: Buffer }[];
+  private readonly refusals = new Map<string, number>();
   private reaper: NodeJS.Timeout | null = null;
   private closing = false;
 
   constructor(private readonly cfg: HttpConfig, private readonly host: FrontendHost) {
-    this.expected = digest(cfg.bearer.reveal());
+    this.expected = cfg.bearers.map((b) => ({ name: b.name, digest: digest(b.secret.reveal()) }));
   }
 
   count(): number { return this.sessions.size; }
@@ -99,11 +105,26 @@ class HttpFront {
     }
   }
 
-  private authorised(req: IncomingMessage): boolean {
+  /** The name of the token the request carries, or null. */
+  private authorised(req: IncomingMessage): string | null {
     const h = req.headers.authorization;
     const m = typeof h === 'string' ? /^Bearer +(\S+) *$/i.exec(h) : null;
     // Both sides hashed: equal lengths for timingSafeEqual, and nothing learned from the length.
-    return timingSafeEqual(digest(m?.[1] ?? ''), this.expected) && m !== null;
+    // Every token is compared, so the time does not tell which one came close.
+    const got = digest(m?.[1] ?? '');
+    let name: string | null = null;
+    for (const e of this.expected) if (timingSafeEqual(got, e.digest)) name = e.name;
+    return m ? name : null;
+  }
+
+  /** Says which machine still uses a missing or replaced token. */
+  private logRefusal(req: IncomingMessage): void {
+    const from = req.socket.remoteAddress ?? 'unknown';
+    const now = Date.now();
+    if (now - (this.refusals.get(from) ?? -Infinity) < REFUSAL_LOG_MS) return;
+    if (this.refusals.size >= REFUSAL_LOG_ADDRESSES) this.refusals.clear();
+    this.refusals.set(from, now);
+    this.host.log.warn('http request refused: no valid bearer token', { from, sent: req.headers.authorization === undefined ? 'none' : 'unknown token' });
   }
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -123,7 +144,9 @@ class HttpFront {
       this.refuse(req, res, 403);
       return;
     }
-    if (!this.authorised(req)) {
+    const token = this.authorised(req);
+    if (token === null) {
+      this.logRefusal(req);
       this.refuse(req, res, 401, { 'www-authenticate': 'Bearer' });
       return;
     }
@@ -138,8 +161,8 @@ class HttpFront {
       return;
     }
     switch (req.method) {
-      case 'POST': return this.post(req, res);
-      case 'DELETE': return this.delete(req, res);
+      case 'POST': return this.post(req, res, token);
+      case 'DELETE': return this.delete(req, res, token);
       default:
         // GET would open an SSE stream: this server answers every request with JSON only.
         this.drain(req);
@@ -162,11 +185,11 @@ class HttpFront {
     return Array.isArray(v) ? v[0] : v;
   }
 
-  private async delete(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async delete(req: IncomingMessage, res: ServerResponse, token: string): Promise<void> {
     this.drain(req);
     const id = this.sessionId(req);
     const e = id ? this.sessions.get(id) : undefined;
-    if (!e) {
+    if (!e || e.token !== token) {
       jsonError(res, 404, -32001, 'Session not found');
       return;
     }
@@ -174,7 +197,7 @@ class HttpFront {
     res.writeHead(200).end();
   }
 
-  private async post(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async post(req: IncomingMessage, res: ServerResponse, token: string): Promise<void> {
     const body = await readBody(req, MAX_BODY_BYTES);
     if (body === 'too-large') {
       this.refuse(req, res, 413);
@@ -190,7 +213,7 @@ class HttpFront {
     const id = this.sessionId(req);
     if (id !== undefined) {
       const e = this.sessions.get(id);
-      if (!e) {
+      if (!e || e.token !== token) {
         jsonError(res, 404, -32001, 'Session not found');
         return;
       }
@@ -210,12 +233,17 @@ class HttpFront {
         .end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: `Too many sessions (at most ${this.cfg.maxSessions}); end one with DELETE or retry later` }, id: null }));
       return;
     }
-    await this.create(req, res, parsed);
+    await this.create(req, res, parsed, token);
   }
 
-  private async create(req: IncomingMessage, res: ServerResponse, parsed: unknown): Promise<void> {
+  private async create(req: IncomingMessage, res: ServerResponse, parsed: unknown, token: string): Promise<void> {
     this.pending++;
     let entry: Entry | null = null;
+    const from = req.socket.remoteAddress;
+    const open = (srv: McpServer): Session => {
+      const client = clientName(srv);
+      return this.host.router.openSession({ transport: 'mcp-http', ceiling: this.cfg.ceiling, tokenName: token, ...(client ? { client } : {}), ...(from ? { from } : {}) });
+    };
     try {
       const transport = new JsonResponseTransport({
         sessionIdGenerator: () => randomUUID(),
@@ -227,13 +255,10 @@ class HttpFront {
         },
       });
       const server = createMcpServer(this.host, (srv) => {
-        if (!entry!.session) {
-          const client = clientName(srv);
-          entry!.session = this.host.router.openSession({ transport: 'mcp-http', ceiling: this.cfg.ceiling, ...(client ? { client } : {}) });
-        }
+        entry!.session ??= open(srv);
         return entry!.session;
       });
-      entry = { id: '', server, transport, session: null, lastUsed: Date.now(), active: new Set([res]), closing: null };
+      entry = { id: '', token, server, transport, session: null, lastUsed: Date.now(), active: new Set([res]), closing: null };
       res.once('close', () => entry?.active.delete(res));
       await server.connect(transport);
       await transport.handleRequest(req, res, parsed);
@@ -244,8 +269,7 @@ class HttpFront {
       // The initialize request failed: nothing to keep.
       await entry.server.close().catch(() => {});
     } else if (entry && !entry.session) {
-      const client = clientName(entry.server);
-      entry.session = this.host.router.openSession({ transport: 'mcp-http', ceiling: this.cfg.ceiling, ...(client ? { client } : {}) });
+      entry.session = open(entry.server);
     }
   }
 
@@ -331,13 +355,7 @@ export const mcpHttp: AccessTransport<HttpConfig> = {
   parseConfig(env, ctx) {
     if (!env.DCM_HTTP_PORT) return null;
     const port = intVar(env, 'DCM_HTTP_PORT', 0, 65535, 0);
-    const src = bearerSource(env);
-    if (!src) {
-      throw new ConfigError(`DCM_HTTP_PORT is set, but there is no bearer token: set DCM_HTTP_BEARER_FILE, the credential ${BEARER_CREDENTIAL} or DCM_HTTP_BEARER (at least ${MIN_BEARER_CHARS} characters). HTTP never runs without one`);
-    }
-    const where = describeBearerSource(src);
-    const bearer = ctx.secret(src, 'http bearer');
-    checkBearer(bearer.reveal(), where);
+    const bearers = serverBearers(env, (spec, label) => ctx.secret(spec, label));
     const certFile = env.DCM_HTTP_TLS_CERT_FILE;
     const keyFile = env.DCM_HTTP_TLS_KEY_FILE;
     if (!!certFile !== !!keyFile) throw new ConfigError('DCM_HTTP_TLS_CERT_FILE and DCM_HTTP_TLS_KEY_FILE go together: set both or neither');
@@ -355,7 +373,7 @@ export const mcpHttp: AccessTransport<HttpConfig> = {
     return {
       host: env.DCM_HTTP_HOST || '127.0.0.1',
       port,
-      bearer,
+      bearers,
       allowedOrigins: new Set(origins),
       maxSessions: intVar(env, 'DCM_HTTP_MAX_SESSIONS', 1, 100_000, DEFAULT_MAX_SESSIONS),
       ceiling: parseCeiling(env.DCM_HTTP_ARM, [], 'DCM_HTTP_ARM'),

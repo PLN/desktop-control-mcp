@@ -270,10 +270,31 @@ container.
 |---|---|---|
 | `DCM_HTTP_PORT` | off | Serve MCP over HTTP at `/mcp` on this port instead of on stdio |
 | `DCM_HTTP_HOST` | `127.0.0.1` | Address to listen on. The Docker image sets `0.0.0.0` inside the container |
-| `DCM_HTTP_BEARER_FILE`, `DCM_HTTP_BEARER` | one required | Bearer token, at least 32 characters. The systemd credential `dcm-http-bearer` also works |
+| `DCM_HTTP_BEARER_FILE`, `DCM_HTTP_BEARER` | see below | A single bearer token, at least 32 characters. The systemd credential `dcm-http-bearer` also works. `call` uses this one |
+| `DCM_HTTP_BEARER_DIR` | none | Directory of [named tokens](#named-tokens), one file each |
 | `DCM_HTTP_TLS_CERT_FILE`, `DCM_HTTP_TLS_KEY_FILE` | none | Serve HTTPS with this certificate and key |
 | `DCM_HTTP_ALLOWED_ORIGINS` | none | Browser origins to accept, comma-separated. Requests without an `Origin` header are not affected |
 | `DCM_HTTP_MAX_SESSIONS` | `64` | Sessions open at the same time; further ones get HTTP 503. Some clients never close theirs, and an unused one expires after 24 hours. One takes about 50 KB, so a few hundred is fine |
 | `DCM_URL` | none | For `call`: the server to talk to, such as `http://127.0.0.1:8770/mcp` |
 
-`GET /healthz` answers `ok` without a token.
+`GET /healthz` answers `ok` without a token. The server needs at least one token: the single one, a named one,
+or both.
+
+#### Named tokens
+
+Give every client its own token, so that you can see which one is in use and replace one without touching the
+others. Each file in `DCM_HTTP_BEARER_DIR` holds one token, and the file name is its name: lower-case letters,
+digits, `-` and `_`, at most 32 characters. Hidden files are skipped; any other file is an error, so that a
+forgotten backup does not stay valid.
+
+The log line `session opened` shows `tokenName` and the client's address in `from`. The single token is logged
+as `default`. All tokens have the same rights, and a session only works with the token that opened it.
+
+To replace a token without an interruption for its client:
+
+1. Add the new token under a new name, such as `laptop-2`, and restart the server.
+2. Put it in the client and check that its next session logs the new name.
+3. Remove the old file and restart. A client that still uses it gets HTTP 401, and the server logs its address
+   at most once a minute.
+
+A restart ends the open sessions; clients open a new one. Behind a proxy, `from` is the proxy's address.

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Named bearer tokens: one file per client in `DCM_HTTP_BEARER_DIR`. The log shows which token opened a
+  session and from which address, and which address sent a wrong one.
+
 ## 0.1.0 (2026-12-24)
 
 First public release.

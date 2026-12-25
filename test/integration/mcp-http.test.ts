@@ -96,6 +96,60 @@ test('HTTP: healthz, 401, 403, 404, 405, 413, and the bearer never in a log', as
   }
 });
 
+test('HTTP named tokens: each opens its own sessions, and the log names the token and the address', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-tokens-'));
+  const LAPTOP = `laptop_${BEARER}`;
+  const DESK = `desk_${BEARER}`;
+  const RETIRED = `retired_${BEARER}`;
+  fs.writeFileSync(path.join(dir, 'laptop'), `${LAPTOP}\n`);
+  fs.writeFileSync(path.join(dir, 'desk'), `${DESK}\n`);
+  fs.writeFileSync(path.join(dir, '.hidden'), RETIRED);
+  const r = await start({ DCM_HTTP_BEARER_DIR: dir });
+  try {
+    const lines = (msg: string) => r.logs.map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => l.msg === msg);
+    const laptop = await connect(r.url, LAPTOP);
+    const desk = await connect(r.url, DESK);
+    const single = await connect(r.url);
+    assert.deepEqual(lines('session opened').map((l) => l.tokenName), ['laptop', 'desk', 'default']);
+    assert.match(String(lines('session opened')[0]!.from), /127\.0\.0\.1$/);
+
+    const stolen = { authorization: `Bearer ${DESK}`, 'mcp-session-id': laptop.transport.sessionId! };
+    assert.equal((await post(r.url, stolen, JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }))).status, 404);
+    assert.equal((await fetch(r.url, { method: 'DELETE', headers: stolen })).status, 404);
+    assert.ok((await laptop.client.listTools()).tools.length > 0, 'the session is still there for its own token');
+
+    for (let i = 0; i < 3; i++) assert.equal((await post(r.url, { authorization: `Bearer ${RETIRED}` })).status, 401);
+    const refused = lines('http request refused: no valid bearer token');
+    assert.equal(refused.length, 1, 'a client that keeps trying is logged once');
+    assert.equal(refused[0]!.sent, 'unknown token');
+    assert.match(String(refused[0]!.from), /127\.0\.0\.1$/);
+    const all = r.logs.join('\n');
+    for (const t of [LAPTOP, DESK, BEARER, RETIRED]) assert.ok(!all.includes(t));
+    for (const c of [laptop, desk, single]) await c.client.close();
+  } finally {
+    await r.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('HTTP named tokens: they work without a single token; a backup file and a repeated token are refused', async () => {
+  const start2 = (dir: string, extra: Record<string, string> = {}) => createServer({
+    env: { DCM_TARGETS: JSON.stringify({ targets: { lab: { backend: 'vnc', vnc: { host: '127.0.0.1', port: 1, tls: { mode: 'plain' } } } } }), DCM_HTTP_PORT: '0', DCM_OCR_ENGINE: 'off', DCM_HTTP_BEARER_DIR: dir, ...extra },
+    write: () => {},
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-tokens-'));
+  try {
+    await assert.rejects(start2(dir), /no bearer token/);
+    fs.writeFileSync(path.join(dir, 'laptop'), BEARER);
+    await (await start2(dir)).close();
+    await assert.rejects(start2(dir, { DCM_HTTP_BEARER: BEARER }), /the same bearer token as "default"/);
+    fs.writeFileSync(path.join(dir, 'laptop.bak'), `old_${BEARER}`);
+    await assert.rejects(start2(dir), /laptop\.bak is not a token name/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('HTTP sessions: unarmed by default, prompts and the guide tool, the session cap answers 503', async () => {
   const r = await start({ DCM_HTTP_MAX_SESSIONS: '2' });
   try {

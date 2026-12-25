@@ -76,7 +76,7 @@ export class ToolRouterImpl implements ToolRouter {
       await Promise.all([this.callsEnded(closed.id), ...[...this.o.runtimes.values()].map((rt) => rt.closeSession(closed.id))]);
     });
     this.sessions.set(s.id, s);
-    this.o.log.info('session opened', { session: s.id, transport: s.transport, ceiling: [...s.ceiling], client: init.client });
+    this.o.log.info('session opened', { session: s.id, transport: s.transport, ceiling: [...s.ceiling], client: init.client, tokenName: init.tokenName, from: init.from });
     return s;
   }
 

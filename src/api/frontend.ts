@@ -44,6 +44,9 @@ export interface SessionInit {
   /** Gates this session may use at all. A target's own flags can only narrow it (§10.4). */
   ceiling: ReadonlySet<Gate>;
   client?: string;
+  /** For the log: the name of the bearer token that opened it, and the address it came from. */
+  tokenName?: string;
+  from?: string;
 }
 export interface Session {
   readonly id: string;
