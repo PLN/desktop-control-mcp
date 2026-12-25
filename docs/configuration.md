@@ -284,11 +284,11 @@ or both.
 
 Give every client its own token, so that you can see which one is in use and replace one without touching the
 others. Each file in `DCM_HTTP_BEARER_DIR` holds one token, and the file name is its name: lower-case letters,
-digits, `-` and `_`, at most 32 characters. Hidden files are skipped; any other file is an error, so that a
-forgotten backup does not stay valid.
+digits, `-` and `_`, starting with a letter or digit, at most 32 characters. Hidden files are skipped; any
+other file is an error, so that a forgotten backup does not stay valid.
 
 The log line `session opened` shows `tokenName` and the client's address in `from`. The single token is logged
-as `default`. All tokens have the same rights, and a session only works with the token that opened it.
+as `default`, so no file can have that name next to it. All tokens have the same rights, and a session only works with the token that opened it.
 
 To replace a token without an interruption for its client:
 

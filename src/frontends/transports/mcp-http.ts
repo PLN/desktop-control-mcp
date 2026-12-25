@@ -122,7 +122,9 @@ class HttpFront {
     const from = req.socket.remoteAddress ?? 'unknown';
     const now = Date.now();
     if (now - (this.refusals.get(from) ?? -Infinity) < REFUSAL_LOG_MS) return;
-    if (this.refusals.size >= REFUSAL_LOG_ADDRESSES) this.refusals.clear();
+    // Kept in the order they were last logged, so a full table drops the oldest.
+    this.refusals.delete(from);
+    if (this.refusals.size >= REFUSAL_LOG_ADDRESSES) this.refusals.delete(this.refusals.keys().next().value!);
     this.refusals.set(from, now);
     this.host.log.warn('http request refused: no valid bearer token', { from, sent: req.headers.authorization === undefined ? 'none' : 'unknown token' });
   }

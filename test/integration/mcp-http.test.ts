@@ -143,6 +143,9 @@ test('HTTP named tokens: they work without a single token; a backup file and a r
     fs.writeFileSync(path.join(dir, 'laptop'), BEARER);
     await (await start2(dir)).close();
     await assert.rejects(start2(dir, { DCM_HTTP_BEARER: BEARER }), /the same bearer token as "default"/);
+    fs.writeFileSync(path.join(dir, 'two'), `one_${BEARER}\ntwo_${BEARER}\n`);
+    await assert.rejects(start2(dir), /whitespace in it/);
+    fs.rmSync(path.join(dir, 'two'));
     fs.writeFileSync(path.join(dir, 'laptop.bak'), `old_${BEARER}`);
     await assert.rejects(start2(dir), /laptop\.bak is not a token name/);
   } finally {

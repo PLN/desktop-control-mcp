@@ -34,9 +34,10 @@ export function describeBearerSource(s: SecretSpec | { env: string }): string {
   return s.env;
 }
 
-/** A token shorter than 32 characters, or with whitespace around it, is a configuration error. */
+/** A token shorter than 32 characters, or with whitespace in or around it, is a configuration error. */
 export function checkBearer(value: string, where: string): void {
   if (value !== value.trim()) throw new ConfigError(`${where}: the bearer token has whitespace before or after it; remove it`);
+  if (/\s/.test(value)) throw new ConfigError(`${where}: the bearer token has whitespace in it, which no client can send; use one token per file`);
   if (value.length < MIN_BEARER_CHARS) throw new ConfigError(`${where}: the bearer token must be at least ${MIN_BEARER_CHARS} characters`);
 }
 
